@@ -1,0 +1,188 @@
+# CryingObsidian v3.0
+
+**Standalone Python AST Bundler, Polymorphic Multi-VM Compiler, Bedrock Asset Armor, and Key-Locked Recovery CLI for Minecraft Bedrock Edition (`.mcpack` / `.mcaddon` / `.js`)**
+
+CryingObsidian is a custom protection suite built from scratch in Python for Minecraft Bedrock Edition Script API addons and resource packs. It compiles and virtualizes JavaScript directly for Bedrock's QuickJS engine while armoring textures, JSON-UI, geometries, animations, render controllers, and Molang variables across the entire pack.
+
+It uses zero third-party JavaScript obfuscators (no `javascript-obfuscator`, no `obfuscator.io`, no Terser), zero Node.js runtime, and zero external imaging libraries like Pillow. Everything runs from pure Python plus `tree-sitter` for exact ES2022+ AST parsing.
+
+---
+
+## Why CryingObsidian Works So Well on Bedrock
+
+Generic web obfuscators break constantly on Minecraft Bedrock or get unpacked in minutes by scripts and AI tools:
+- Web obfuscators inject browser or Node globals (`window`, `document`, `Buffer`, `process`, `atob`), `eval()` loops, or `debugger` traps that immediately crash QuickJS or trip Bedrock's 6 ms tick watchdog.
+- Standard string-array obfuscators decode one big string pool at startup, letting anyone run the init stub once and dump every string in plain text.
+- Naive pack "protectors" corrupt ZIP headers or `\u00xx`-escape Cereal JSON keys, breaking Android, iOS, Xbox, PlayStation, Switch, or Bedrock Dedicated Server (BDS).
+
+CryingObsidian is engineered around Bedrock's actual C++ and QuickJS runtime rules:
+- **100% Cross-Platform Safe:** Output `.mcpack` and `.mcaddon` files load cleanly across Windows, Android, iOS, Xbox, PlayStation, Nintendo Switch, and BDS with zero Content Log errors.
+- **Zero Startup String Pool:** At Level 5, top-level module initialization, event subscriptions (`world.afterEvents`, `system.beforeEvents`), and callbacks all execute inside the bytecode VM. Strings decrypt lazily on demand per `(functionId, instructionPointer)` and are never cached in plain text.
+- **Multi-VM Bytecode Architecture:** Instead of relying on one static VM interpreter, Level 5 splits root functions across **2 to 3 independent, freshly synthesized VM interpreters** inside the same `.js` file, each with its own cipher circuit, rolling-key state machine, endianness, operand wire layout, and shuffled opcode table.
+- **Engine-Aware Pack Armor:** Exploits Bedrock's native C++ `TextureGroup` `.tga > .png` priority rule to serve real 32-bit `.tga` textures in-game while replacing every `.png` in the pack with a custom `256x144` Crying Obsidian poster reading **`PNG PROTECTED BY CRYINGOBSIDIAN`**, alongside cross-JSON Resource Pack alias and custom Molang variable scrambling.
+- **Tick-Safe Performance:** Automatically detects `system.runInterval` and `system.runJob` callbacks (plus `--hot-functions`) and compiles them into Fast-Tier register superinstructions with XOR-masked hot slots so server TPS stays smooth even on mobile devices.
+
+---
+
+## Open-Source Security (Kerckhoffs's Principle)
+
+CryingObsidian is designed under **Kerckhoffs's Principle**: a protection system must remain secure even when 100% of its source code is public, relying solely on the per-build secret key rather than keeping the compiler secret.
+
+Even if someone studies every line of this repository, they cannot build a universal "one-click deobfuscator" or recover your original source without your build key:
+
+1. **Zero Universal Keys or Fixed Magic Constants:** Classic PRNG and hash constants (`1664525`, `1013904223`, `0x811c9dc5`, `0x9e3779b9`, etc.) never appear in output builds. Every build generates fresh full-period Hull-Dobell LCG parameters ($a \equiv 1 \pmod 4$, odd $c$), random Marsaglia `xorshift32` shift triples, random odd `Z/256Z` and `Z/2^32Z` multipliers, and XOR-split constants. Two builds of the exact same script share zero 32-bit constants.
+2. **Per-Build Synthesized Cipher Circuits:** Instead of a fixed `nextByte()` decryption formula, the compiler composes a random 4-to-6 gate invertible `Z/256Z` byte circuit (`XOR`, `ADD/SUB`, odd modular multiplication, bit rotations, nibble swaps) and 1 of 4 non-linear 16-bit rolling-key state steppers per VM partition, emitting custom inverse JavaScript ASTs every time.
+3. **Homophonic Opcode Aliasing & Permuted Wire Formats:** Frequent opcodes map to 2 to 3 distinct byte IDs (~170 active `switch` arms per VM including 18 to 24 decoy handlers) routed through an affine byte bijection. Endianness, multi-operand binary wire order, and internal tuple indices (`FN_META`, `env`, `tryStack`) permute randomly on every build across 2 to 3 separate VM dispatchers.
+4. **Anti-Beautify & Anti-Hook Silent Key Poisoning:** Each VM partition cross-checks `Function.prototype.toString` formatting across all peer VM dispatchers (QuickJS `[native code]` safe) and verifies native prototype/arity integrity on `String.fromCharCode`, `Math.imul`, `Function.prototype.call`, and `Array.prototype.push`. Reformatting the file or attaching a dynamic string-logger hook silently shifts the 32-bit master rolling key, turning bytecode execution into garbage without throwing an obvious tamper string to grep for.
+5. **Destructive One-Way Erasure:** Multi-file ES module boundaries, local variable and function names, outer function wrapper stubs, comments, JSON filenames, RP geometry/animation/controller/particle short-aliases, and custom Molang variable names are permanently stripped from the output pack.
+6. **Cryptographic Vault Recovery (`COVAULT3`) & World Key-Locking (`--pack-key`):**
+   - **Owner Decryption (`decrypt`):** Restoring an encrypted pack back to its original unbundled source does not "reverse" the obfuscation. It unlocks an authenticated **256-bit ChaCha20 + PBKDF2-HMAC-SHA256 (`200,000` iterations, Encrypt-then-MAC)** `.covault` archive using your 128-bit build/recovery key. Without that key, vault decryption is mathematically infeasible.
+   - **Runtime World Lock (`--pack-key`):** For private servers and Realms, `--pack-key "<SECRET>"` encrypts all VM bytecode streams, string vaults, and master keys using three 32-bit words from a **32-round 128-bit ARX KDF** where `<SECRET>` is never stored anywhere inside the `.mcpack` or `.mcaddon`. You store the secret once in your world save via `world.setDynamicProperty("co:pack_key", "<SECRET>")`, and the pack only unlocks inside that authorized world.
+
+---
+
+## What Gets Protected
+
+### 1. The 5 Cumulative JavaScript Protection Levels
+
+| Level | Tier | What It Does |
+| :---: | :--- | :--- |
+| **L1** | **No Skids** *(Light)* | Strips all comments, collapses code to single-line output, renames local variables, parameters, labels, and non-exported helpers via full lexical scope analysis (`_0x1a3f`, `_v9b`), lowers untagged template literals, rewrites integers into hex/bitwise forms, and encrypts strings into an XOR + index-offset array. |
+| **L2** | **Confuse Casual AI** *(Medium)* | Everything in L1 + per-build rolling multi-byte XOR + bit-rotation + shuffled 64-char custom alphabet cipher (lossless UTF-16 for `§` formatting codes, custom UI glyphs, and emojis), out-of-order string chunk splitting, safe bracket property indirection, and multi-step constant arithmetic noise. |
+| **L3** | **Break Static Analysis** *(Heavy)* | Everything in L2 + runtime dynamic key derivation (`Math.imul` + `xorshift32` over decoy arrays with zero plaintext keys), runtime checksum-tied opaque predicates, 2-tier nested Control-Flow Flattening (skipping hot tick callbacks), and lookalike homoglyph identifiers (`_lI1l1I`, `_O0oQ0O`). |
+| **L4** | **AI Hallucinates / Partial Only** *(Extreme)* | Everything in L3 + multi-file ES module bundling, anonymous `@minecraft/*` namespace import cloaking (`import * as _O0oQ from "@minecraft/server"` so `world`, `system`, and `ActionFormData` disappear from headers), 3 to 5 distinct polymorphic inline string decoders per file (RC4-variant, 4-round byte Feistel, affine + CBC, bit-rotate + CBC, synthesized byte circuit), checksum-masked operator trampolines, layered XOR state machines, and decoy Bedrock helper structures. |
+| **L5** | **Completely Cooked** *(Multi-VM Hybrid Bytecode)* | Multi-file bundling + namespace API cloaking + **2 to 3 independent synthesized Hybrid Register/Stack Bytecode VMs per file** + **outer function wrapper stub elimination** + **top-level module init virtualization** (zero outer string pools) + per-`(fnId, IP)` lazy string decryption with 2-3x split method/API names + stateful rolling-key bytecode decoding with per-block keys, jump `rk_delta` transitions, and dead junk islands + register peephole superinstructions + 100% callback, `try/catch/finally`, `async/await`, and loop-closure cell virtualization + cross-VM bytecode self-checksumming + QuickJS-safe anti-beautify & anti-hook silent key poisoning + optional `--pack-key` world lock. |
+
+### 2. Cross-Platform Bedrock Pack Armor (Enabled Automatically on `.mcpack` / `.mcaddon`)
+
+When encrypting any `.mcpack` or `.mcaddon` (including pure Resource Packs with zero `.js` files; disable anytime with `--no-armor`), CryingObsidian also armors non-script pack assets:
+
+- **Pure-Python `.png` to 32-Bit `.tga` Converter + Troll `.png` Shadowing:** Losslessly decodes eligible `textures/**/*.png` files (`RGBA`, `RGB`, `Indexed PLTE + tRNS`, `Grayscale`, `Grayscale+Alpha`, and all 5 PNG scanline filters) into RenderDragon-compliant 32-bit uncompressed Truevision TGA v1 (`BGRA`) files at the exact same texture stem, strips `.png` extensions from JS texture literals (such as `ActionFormData.button` icons), indexes all stems in `textures/textures_list.json`, and replaces the `.png` files with a custom `256x144` Crying Obsidian pixel-art poster reading **`PNG PROTECTED BY CRYINGOBSIDIAN`**. Automatically skips `pack_icon.png`, `world_icon.png`, `font/`, `textures/colormap/`, `textures/environment/`, `textures/gui/`, `textures/map/`, and textures above `512x512`.
+- **Cross-JSON Resource Pack Alias & Custom Molang Scrambling:** Builds a full RP reference graph renaming pack-defined `geometry.*`, `animation.*`, `controller.animation.*` (and internal state names), `controller.render.*`, custom particle identifiers, `client_entity` / `attachable` short-aliases (`Geometry.*`, `Texture.*`), and custom Molang `v.*` / `variable.*` math variables to lowercase case-safe homoglyphs while keeping vanilla player variables (`variable.is_first_person`, `variable.hand_bob`, etc.) intact.
+- **Custom JSON-UI `.colock` Cloaking & Safe Vanilla Override Preservation:** Converts custom-namespaced UI modules registered in `ui/_ui_defs.json` into `ui/*.colock` files while automatically preserving vanilla UI screen override paths (`ui/server_form.json`, `ui/hud_screen.json`, `ui/start_screen.json`, etc.) and plain-ASCII structural keys so `ModalFormData` `$max_text_edit_length` overrides and HUD bindings merge cleanly over vanilla.
+- **Homoglyph JSON Filename Scrambling & Cereal-Safe Minification:** Scrambles unreferenced filenames inside directory-scanned folders (`entities/`, `entity/`, `items/`, `blocks/`, `recipes/`, `spawn_rules/`, `animations/`, `animation_controllers/`, `render_controllers/`, `models/`, `particles/`, `attachables/`, `fogs/`, `dialogue/`) and minifies all JSONC files to single-line ASCII-key output stripping `//` and `/* */` comments and trailing commas.
+- **Binary `scripts/*.colock` Honeypots & Metadata Hygiene:** Places high-entropy `COLOCK` decoy files beside the bundled `.js` entry script, strips `tEXt`/`zTXt`/`iTXt`/`tIME` authorship metadata from remaining PNGs, and strips `#` comments from `.mcfunction` files.
+
+---
+
+## Installation
+
+Requires **Python 3.10+** (tested through Python 3.15). Install the two pure-wheel parser packages:
+
+```bash
+pip install -r requirements.txt
+```
+
+Or directly:
+
+```bash
+pip install tree-sitter tree-sitter-javascript
+```
+
+---
+
+## Usage
+
+### Interactive TUI Mode (Drag-and-Drop Friendly)
+
+Launch with no arguments (or `-i` / `--interactive`) to open the 24-bit ANSI Crying Obsidian terminal interface:
+
+```bash
+python crying_obsidian.py
+```
+
+1. Select **`[1] Encrypt`** or **`[2] Decrypt`**.
+2. Drag and drop your `.mcpack`, `.mcaddon`, `.js`, or `.covault` file into the terminal (surrounding quotes and PowerShell `& '...'` prefixes are cleaned automatically).
+3. **To Encrypt:** Choose a Protection Level (`1` to `5`, default `5`) and press Enter to generate a fresh **128-bit cryptographic recovery key** (or type your own custom key). Save the printed recovery key if you ever want to restore the original pack.
+4. **To Decrypt:** Enter your recovery key to verify the `HMAC-SHA256` authentication tag and restore `<name>_decrypted.<ext>` byte-for-byte.
+
+### CLI Examples
+
+```bash
+# Encrypt a .mcaddon or .mcpack at Level 5 (Multi-VM + ES Bundler + Pack Armor + AST Verification)
+python crying_obsidian.py encrypt MyAddon.mcaddon --level 5 --verify
+
+# Encrypt with a custom recovery key and embed the encrypted ChaCha20-HMAC vault inside the archive
+python crying_obsidian.py encrypt MyAddon.mcaddon -l 5 -s "MyOwnerRecoveryKey#2026" --embed-vault --verify
+
+# Restore an encrypted .mcpack, .mcaddon, .js, or .covault back to the exact original source
+python crying_obsidian.py decrypt MyAddon_crying_obsidian_L5.mcaddon --key "MyOwnerRecoveryKey#2026"
+
+# Encrypt scripts only without non-JS Pack Armor
+python crying_obsidian.py encrypt MyAddon.mcpack -l 5 --no-armor --verify
+
+# Mark heavy voxel or meshing loops as Fast-Tier inside the VM
+python crying_obsidian.py encrypt MySkinPack.mcpack -l 5 --hot-functions buildSkinBatches,applySkinCode --verify
+
+# Lock runtime VM execution to a secret world dynamic property (secret key is never stored in the pack)
+python crying_obsidian.py encrypt MyRealmPack.mcpack -l 5 --pack-key "MyRealmSecret#2026" --key-prop "myrealm:key" --verify
+```
+
+### CLI Flags Reference
+
+#### `encrypt` (default command)
+
+| Flag | Description |
+| :--- | :--- |
+| `input` | Path to `.mcpack`, `.mcaddon`, `.zip`, or standalone `.js` file. Omit to launch interactive TUI. |
+| `-l`, `--level {1..5}` | Protection level from `1` (Light) to `5` (Multi-VM Polymorphic Bytecode). Default: `5`. |
+| `-s`, `--seed <KEY>` | Deterministic build and recovery key. Defaults to a random 128-bit hex key per build. |
+| `-o`, `--output <PATH>` | Custom output path. Defaults to `<name>_crying_obsidian_L<level>.<ext>`. |
+| `--verify` | Re-parse generated `.js` output through `tree-sitter` and verify ES module boundaries and QuickJS safety. |
+| `--bundle` / `--no-bundle` | Force-enable or disable multi-file ES module bundling (auto-enabled on archives at Levels 4 and 5). |
+| `--no-armor` | Disable non-JS Pack Armor (`.tga` + troll `.png`, RP alias/Molang scrambling, `ui/*.colock`, JSON renaming). |
+| `--embed-vault` | Embed the encrypted ChaCha20-HMAC `.covault` inside the output archive (or sidecar `.covault` for `.js`). |
+| `--no-vault` | Do not save a local encrypted recovery vault in `.co_vaults/`. |
+| `--pack-key <SECRET>` | Lock Level 5 runtime execution to an external world secret via 32-round 128-bit ARX KDF. |
+| `--key-prop <PROP_ID>` | `world.getDynamicProperty` key queried lazily at runtime for `--pack-key` (default: `co:pack_key`). |
+| `--hot-functions <NAMES>` | Comma-separated function names compiled in Fast-Tier VM mode alongside `system.runInterval`. |
+| `--no-anti-beautify` | Disable cross-VM `Function.prototype.toString` anti-beautify key binding. |
+| `-i`, `--interactive` | Launch interactive TUI menu. |
+
+#### `decrypt`
+
+| Flag | Description |
+| :--- | :--- |
+| `input` | Encrypted `.mcpack`, `.mcaddon`, `.js`, or `.covault` file. |
+| `-k`, `--key <KEY>` | Build / recovery key (or `--pack-key` secret if compiled with external key lock). |
+| `-o`, `--output <PATH>` | Custom restored output path. Defaults to `<name>_decrypted.<ext>`. |
+
+---
+
+## Project Layout
+
+```text
+CryingObsidian/
+├── crying_obsidian.py                # CLI entry point & interactive Truecolor TUI
+├── requirements.txt                  # Dependencies (tree-sitter, tree-sitter-javascript)
+├── crying_obsidian/
+│   ├── ui.py                         # 24-bit ANSI Crying Obsidian palette, pixel icon & step cards
+│   ├── armor.py                      # Pure-Python PNG->TGA + troll PNG, RP/Molang & JSON pack armor
+│   ├── vault.py                      # ChaCha20 + PBKDF2-HMAC-SHA256 authenticated recovery vault
+│   ├── ast_nodes.py                  # Mutable ES2022+ AST dataclasses & recursive ASTTransformer
+│   ├── parser.py                     # tree-sitter-javascript CST to AST lowerer
+│   ├── codegen.py                    # Precedence-aware compact single-line JS generator
+│   ├── scope.py                      # Lexical scope binder, module signature & hot-path detector
+│   ├── bundler.py                    # Topological multi-file ES module AST bundler
+│   ├── rng.py                        # 128-bit CSPRNG seeding & short/homoglyph name generators
+│   ├── ciphers.py                    # Circuit/PRNG synthesizers, L1-L5 string vaults & ARX KDF
+│   ├── pipeline.py                   # Cumulative Level 1 to Level 5 compiler pipeline
+│   ├── packager.py                   # Encrypt/decrypt .js & recursive .mcpack/.mcaddon ZIP handler
+│   ├── verifier.py                   # --verify syntax, ES module & QuickJS safety verifier
+│   └── transforms/
+│       ├── level1.py                 # L1: Scope renaming, template lowering, hex/bitwise ints
+│       ├── level2.py                 # L2: Bracket property indirection & arithmetic constant noise
+│       ├── level3.py                 # L3: Checksum opaque predicates & 2-tier nested CFF
+│       ├── level4.py                 # L4: Namespace API cloaking, masked trampolines & state machines
+│       └── level5_vm.py              # L5: Multi-VM rolling-key Hybrid Register/Stack Bytecode engine
+└── tests/
+    └── test_crying_obsidian.py       # Automated AST, Pack Armor, vault, Kerckhoffs & live V8 suite
+```
+
+---
+
+## Running Tests
+
+```bash
+python -m unittest discover -s tests -v
+```

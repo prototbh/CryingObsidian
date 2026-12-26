@@ -1,0 +1,32 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# CryingObsidian recovery vaults & local pack artifacts
+.co_vaults/
+*.covault
+*.mcpack
+*.mcaddon
+*_crying_obsidian_L*.js
+*_decrypted.*
+
+# Local test addon folders
+PixelByPixel_BP/
+PixelByPixel_RP/
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
