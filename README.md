@@ -2,6 +2,7 @@
 
 [![Creator: prototbh](https://img.shields.io/badge/Creator-prototbh-9b4dff?style=flat-square&logo=github)](https://github.com/prototbh)
 [![Built With: Google Antigravity](https://img.shields.io/badge/Built%20With-Google%20Antigravity-4285F4?style=flat-square&logo=google&logoColor=white)](https://antigravity.google)
+[![License: Source-Available](https://img.shields.io/badge/License-Source--Available%20(No%20Forks)-e11d48?style=flat-square)](./LICENSE)
 ![Target: Minecraft Bedrock QuickJS](https://img.shields.io/badge/Bedrock-QuickJS%20%26%20Pack%20Armor-14b8a6?style=flat-square)
 ![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 
@@ -29,7 +30,7 @@ CryingObsidian is engineered around Bedrock's actual C++ and QuickJS runtime rul
 
 ---
 
-## Open-Source Security (Kerckhoffs's Principle)
+## Public-Source Security (Kerckhoffs's Principle)
 
 CryingObsidian is designed under **Kerckhoffs's Principle**: a protection system must remain secure even when 100% of its source code is public, relying solely on the per-build secret key rather than keeping the compiler secret.
 
@@ -73,7 +74,7 @@ When encrypting any `.mcpack` or `.mcaddon` (including pure Resource Packs with 
 CryingObsidian includes a built-in forensic scanner (`[3] Detect` in interactive mode or `python crying_obsidian.py detect <path>`) to verify whether any `.mcpack`, `.mcaddon`, `.zip`, or `.js` file was protected with CryingObsidian:
 
 - **Cryptographic Subspace Identifiers & Constants:** Generated JS identifiers, 32-bit XOR/key-schedule masks, JSON homoglyph filenames, and scrambled RP/Molang identifiers look completely random to humans and other tools, but sit inside verifiable SHA-256 mathematical subspaces (`~0.4%` random chance vs `85% to 100%` hit rate on CryingObsidian builds).
-- **Execution-Bound Identifier Key Lock (Unremovable):** Every level binds runtime `Function.prototype.name` and sentinel object property keys directly into the string vault and Level 5 VM master rolling keys using branchless XOR key derivation. If someone reads the open-source code and runs an AST renamer (such as Terser or Babel) to scrub the identifier subspace tags, the decryption keys silently drift into garbage and the script stops working.
+- **Execution-Bound Identifier Key Lock (Unremovable):** Every level binds runtime `Function.prototype.name` and sentinel object property keys directly into the string vault and Level 5 VM master rolling keys using branchless XOR key derivation. If someone reads the public source code and runs an AST renamer (such as Terser or Babel) to scrub the identifier subspace tags, the decryption keys silently drift into garbage and the script stops working.
 - **Multi-Flag Corroboration & Fallback Structural Forensics:** A target never pops positive on a single weak heuristic. The detector evaluates up to 9 independent signals (identifier subspace, 32-bit constant subspace, runtime `.name` key-lock circuits, dual-width UTF-16 + custom-64/S-box cipher ASTs, Multi-VM / nested XOR-CFF AST topologies, cross-VM anti-beautify & anti-hook circuits, 32-bit `.tga` + troll `.png` pairs, subspace-tagged RP/Molang symbols, and `COLOCK`/`COVAULT3` records) and requires at least 2 independent flags to match. Even if every identifier in a script is manually scrubbed, the AST cipher and VM/CFF structural analyzers still detect CryingObsidian and report the tamper attempt.
 
 ---
@@ -178,6 +179,7 @@ python crying_obsidian.py encrypt MyRealmPack.mcpack -l 5 --pack-key "MyRealmSec
 
 ```text
 CryingObsidian/
+├── LICENSE                           # Source-Available Personal Use License (All Rights Reserved)
 ├── crying_obsidian.py                # CLI entry point & interactive Truecolor TUI
 ├── requirements.txt                  # Dependencies (tree-sitter, tree-sitter-javascript)
 ├── crying_obsidian/
@@ -218,3 +220,13 @@ python -m unittest discover -s tests -v
 ## Author & Attribution
 
 Created, architected, and owned by **[prototbh](https://github.com/prototbh)**. Built in collaboration with **[Google Antigravity](https://antigravity.google)**.
+
+---
+
+## License
+
+Copyright (c) 2026 **prototbh**. All Rights Reserved.
+
+CryingObsidian is released under the **[CryingObsidian Source-Available Personal Use License](./LICENSE)**:
+- You may download and use CryingObsidian to protect your own packs and make minor local tweaks on your own machine for personal builds.
+- You may **not** redistribute modified versions/forks, rebrand this tool, host it as a service/bot, or copy/extract any of its source code into your own obfuscator or software.
