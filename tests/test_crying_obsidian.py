@@ -1331,6 +1331,176 @@ class CryingObsidianCoreTests(unittest.TestCase):
                 "Anti-beautify key binding failed to poison VM execution when newline was injected!",
             )
 
+    def test_forensic_detector_multi_signal_and_unremovable_keybound_watermarks(self) -> None:
+        from crying_obsidian import ast_nodes as ast_mod
+        from crying_obsidian.codegen import generate_js
+        from crying_obsidian.detector import detect_bytes, detect_target
+        from crying_obsidian.rng import is_co_tagged_identifier
+        from crying_obsidian.scope import analyze_scopes
+
+        plain_rep = detect_bytes(COMPLEX_BEDROCK_MODULE.encode("utf-8"), "plain_addon.js", check_local_vault=False)
+        self.assertFalse(plain_rep.detected)
+        self.assertEqual(plain_rep.matched_flags, 0)
+
+        third_party_obf = (
+            'import { world } from "@minecraft/server";'
+            'const _0x1a2b=["getAllPlayers","sendMessage","Hello"];'
+            'function _0x3c4d(_0x5e){return _0x1a2b[_0x5e-0x100];}'
+            'export function run(){for(const _0x9f of world[_0x3c4d(0x100)]())_0x9f[_0x3c4d(0x101)](_0x3c4d(0x102));}'
+        )
+        tp_rep = detect_bytes(third_party_obf.encode("utf-8"), "other_obf.js", check_local_vault=False)
+        self.assertFalse(tp_rep.detected)
+
+        for lvl in range(1, 6):
+            obf_js, _ = obfuscate_source(
+                COMPLEX_BEDROCK_MODULE,
+                level=lvl,
+                seed=f"detect_lvl_{lvl}",
+                filename="scripts/main.js",
+            )
+            rep = detect_bytes(obf_js.encode("utf-8"), f"out_L{lvl}.js", check_local_vault=False)
+            self.assertTrue(rep.detected, f"Failed to detect Level {lvl}: {rep.to_dict()}")
+            self.assertGreaterEqual(rep.matched_flags, 3)
+            self.assertEqual(rep.estimated_level, lvl)
+            sig_map = {s.flag_id: s.matched for s in rep.signals}
+            self.assertTrue(sig_map["ID-SUBSPACE"])
+            self.assertTrue(sig_map["KEYBIND-LOCK"])
+            self.assertTrue(sig_map["CIPHER-ARCH"])
+
+        scrub_script = (
+            'import { world } from "@minecraft/server";\n'
+            'export function checkTag(n) {\n'
+            '  const tag = "§b[ObsidianLock]";\n'
+            '  return `${tag}:${n * 7}:${world.id}`;\n'
+            '}\n'
+        )
+        l5_orig, _ = obfuscate_source(scrub_script, level=5, seed="scrub_resistance_seed", filename="main.js")
+        prog_scrub = parse_js(l5_orig)
+        sc_scrub = analyze_scopes(prog_scrub)
+
+        clean_counter = 0
+
+        def _next_untagged_ident() -> str:
+            nonlocal clean_counter
+            while True:
+                clean_counter += 1
+                cand = f"_cleanVar{clean_counter}"
+                if not is_co_tagged_identifier(cand):
+                    return cand
+
+        exported_names = sc_scrub.signature.exported_names
+        for scope in sc_scrub.all_scopes:
+            for bname, binding in scope.bindings.items():
+                if bname in exported_names or bname == "checkTag":
+                    continue
+                fresh = _next_untagged_ident()
+                for id_node in binding.decl_identifiers:
+                    id_node.name = fresh
+                for id_node in binding.ref_identifiers:
+                    id_node.name = fresh
+
+        for node in ast_mod.walk_ast(prog_scrub):
+            if isinstance(node, ast_mod.Property) and not node.computed and isinstance(node.key, ast_mod.Identifier):
+                if is_co_tagged_identifier(node.key.name):
+                    node.key.name = _next_untagged_ident()
+
+        scrubbed_js = generate_js(prog_scrub)
+        scrub_rep = detect_bytes(scrubbed_js.encode("utf-8"), "scrubbed_L5.js", check_local_vault=False)
+        self.assertTrue(
+            scrub_rep.detected,
+            f"Detector must STILL detect CryingObsidian after 100% identifier scrubbing: {scrub_rep.to_dict()}",
+        )
+        self.assertTrue(scrub_rep.identifiers_appeared_scrubbed)
+        self.assertEqual(scrub_rep.estimated_level, 5)
+
+        if EDGE_PATH.exists():
+            with tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                (tmp / "clean_l5.js").write_text(l5_orig, encoding="utf-8")
+                (tmp / "scrubbed_l5.js").write_text(scrubbed_js, encoding="utf-8")
+                mock_srv = 'export const world = { id: "Overworld" };'
+                b_srv = base64.b64encode(mock_srv.encode()).decode()
+                imap = json.dumps({"imports": {"@minecraft/server": f"data:text/javascript;base64,{b_srv}"}})
+
+                (tmp / "verify_scrub_break.html").write_text(
+                    f"""<!doctype html><html><head><meta charset="utf-8">
+                    <script type="importmap">{imap}</script></head><body>
+                    <script type="module">
+                    const out = {{}};
+                    try {{
+                        const m1 = await import("./clean_l5.js");
+                        out.clean = m1.checkTag(6);
+                    }} catch (e) {{
+                        out.clean = "ERR:" + String(e);
+                    }}
+                    try {{
+                        const m2 = await import("./scrubbed_l5.js");
+                        out.scrubbed = m2.checkTag(6);
+                    }} catch (e) {{
+                        out.scrubbed = "POISONED:" + String(e);
+                    }}
+                    document.body.textContent = "SCRUB_RES:" + JSON.stringify(out);
+                    </script></body></html>""",
+                    encoding="utf-8",
+                )
+                v8_out = _run_html_in_v8(tmp, "verify_scrub_break.html")
+                self.assertTrue(v8_out.startswith("SCRUB_RES:"), v8_out)
+                parsed_v8 = json.loads(v8_out[len("SCRUB_RES:"):])
+                self.assertEqual(parsed_v8["clean"], "§b[ObsidianLock]:42:Overworld")
+                self.assertNotEqual(
+                    parsed_v8["scrubbed"],
+                    "§b[ObsidianLock]:42:Overworld",
+                    f"Renaming identifiers MUST break runtime decryption: {parsed_v8}",
+                )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rp_only = tmp / "PureRP.mcpack"
+            rp_man = {
+                "format_version": 2,
+                "header": {"name": "PureRP", "uuid": "cccccccc-cccc-cccc-cccc-ccccccccccc1", "version": [1, 0, 0]},
+                "modules": [{"type": "resources", "uuid": "cccccccc-cccc-cccc-cccc-ccccccccccc2", "version": [1, 0, 0]}],
+            }
+            import struct
+            import zlib
+
+            def _pchunk(t: bytes, d: bytes) -> bytes:
+                return struct.pack(">I4s", len(d), t) + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+
+            mini_png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _pchunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0))
+                + _pchunk(b"IDAT", zlib.compress(b"\x00" + b"\xff\x00\xff\xff" * 2 + b"\x00" + b"\x00\xff\xff\xff" * 2))
+                + _pchunk(b"IEND", b"")
+            )
+            with zipfile.ZipFile(rp_only, "w", zipfile.ZIP_DEFLATED) as zrp:
+                zrp.writestr("manifest.json", json.dumps(rp_man))
+                zrp.writestr("textures/items/amethyst_dagger.png", mini_png)
+                zrp.writestr(
+                    "models/entity/dagger.geo.json",
+                    '{"format_version":"1.12.0","minecraft:geometry":[{"description":{"identifier":"geometry.co.dagger"}}]}',
+                )
+                zrp.writestr(
+                    "entity/dagger.entity.json",
+                    '{"format_version":"1.10.0","minecraft:client_entity":{"description":{"identifier":"co:dagger","geometry":{"default":"geometry.co.dagger"},"scripts":{"pre_animation":["v.dagger_spin = 1.0;"]}}}}',
+                )
+
+            raw_unarmored_rep = detect_target(rp_only)
+            self.assertFalse(raw_unarmored_rep.detected)
+
+            armored_rp, _, _ = process_target(rp_only, level=5, seed="pure_rp_detect", verify=True, save_vault=False)
+            rp_rep = detect_target(armored_rp)
+            self.assertTrue(rp_rep.detected, f"Failed to detect pure armored RP: {rp_rep.to_dict()}")
+            self.assertTrue(rp_rep.pack_armor_detected)
+            self.assertGreaterEqual(rp_rep.matched_flags, 2)
+
+            rc_det_cli = cli_mod.main(["detect", str(armored_rp), "--json"])
+            self.assertEqual(rc_det_cli, 0)
+            with mock.patch("builtins.input", side_effect=["3", f'"{armored_rp}"']):
+                with mock.patch("sys.stdin.isatty", return_value=True):
+                    rc_det_i = cli_mod.main(["--interactive"])
+            self.assertEqual(rc_det_i, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,34 @@ JS_RESERVED_WORDS: Set[str] = {
 }
 
 
+IDENT_TAG_MOD = 251
+CONST_TAG_MOD = 199
+RP_TAG_MOD = 197
+
+
+def is_co_tagged_identifier(name: str) -> bool:
+    if len(name) < 2 or name in JS_RESERVED_WORDS:
+        return False
+    digest = hashlib.sha256(f"CO3_ID::{name}".encode("utf-8")).digest()
+    return ((digest[0] << 8) | digest[1]) % IDENT_TAG_MOD == 0
+
+
+def is_co_tagged_u32(val: int) -> bool:
+    u = val & 0xFFFFFFFF
+    if u < 0x10000:
+        return False
+    digest = hashlib.sha256(f"CO3_U32::{u:08x}".encode("utf-8")).digest()
+    return ((digest[0] << 8) | digest[1]) % CONST_TAG_MOD == 0
+
+
+def is_co_tagged_rp_symbol(sym: str) -> bool:
+    s = sym.strip().lower()
+    if len(s) < 5:
+        return False
+    digest = hashlib.sha256(f"CO3_RP::{s}".encode("utf-8")).digest()
+    return ((digest[0] << 8) | digest[1]) % RP_TAG_MOD == 0
+
+
 def normalize_seed(seed_input: Optional[str]) -> str:
     if seed_input is None or str(seed_input).strip() == "":
         return "0x" + secrets.token_hex(16)
@@ -61,6 +89,12 @@ class BuildRNG:
     def rand_u32(self) -> int:
         return self._rng.getrandbits(32)
 
+    def rand_tagged_u32(self) -> int:
+        while True:
+            cand = self._rng.randint(0x01000000, 0x7FFFFFFF)
+            if is_co_tagged_u32(cand):
+                return cand
+
     def rand_state_id(self, used: Set[int], bits: int = 20) -> int:
         lo = 1 << (bits - 4)
         hi = (1 << bits) - 1
@@ -92,46 +126,46 @@ class NameGenerator:
         self.used.add(name)
 
     def next_name(self, hint: str = "") -> str:
-        for attempt in range(10000):
+        for attempt in range(60000):
             if self.level >= 3:
                 cand = self._gen_homoglyph(attempt)
             else:
                 cand = self._gen_short(attempt)
-            if cand not in self.used:
+            if cand not in self.used and is_co_tagged_identifier(cand):
                 self.used.add(cand)
                 return cand
         raise RuntimeError("Exhausted identifier namespace")
 
     def _gen_short(self, attempt: int) -> str:
         mode = self.rng.randint(0, 2)
-        extra = attempt // 64
+        extra = attempt // 1024
         if mode == 0:
-            length = self.rng.randint(3, 5) + min(extra, 4)
+            length = self.rng.randint(4, 5) + min(extra, 4)
             first = self.rng.choice("123456789abcdef")
             rest = "".join(self.rng.choice(self._HEX) for _ in range(length - 1))
             return f"_0x{first}{rest}"
         elif mode == 1:
-            length = self.rng.randint(3, 4) + min(extra, 4)
+            length = self.rng.randint(4, 5) + min(extra, 4)
             first = self.rng.choice("abcdefghijklmnopqrstuvwxyz")
             rest = "".join(self.rng.choice("0123456789abcdefxyzvwk") for _ in range(length - 1))
             return f"_{first}{rest}"
         else:
             prefix = self.rng.choice(["_", "$"])
-            length = self.rng.randint(3, 4) + min(extra, 4)
+            length = self.rng.randint(4, 5) + min(extra, 4)
             body = "".join(self.rng.choice(self._ALNUM) for _ in range(length))
             return f"{prefix}{body}"
 
     def _gen_homoglyph(self, attempt: int) -> str:
-        extra = attempt // 64
+        extra = attempt // 1024
         style = self.rng.randint(0, 3)
         if style < 3:
             heads, body_chars = self._HOMOGLYPH_FAMILIES[style]
-            length = self.rng.randint(5, 8) + min(extra, 5)
+            length = self.rng.randint(6, 9) + min(extra, 5)
             prefix = self.rng.choice(["_", "_$", "$"])
             head = self.rng.choice(heads)
             rest = "".join(self.rng.choice(body_chars) for _ in range(length - 1))
             return f"{prefix}{head}{rest}"
         else:
-            length = self.rng.randint(5, 7) + min(extra, 5)
+            length = self.rng.randint(6, 8) + min(extra, 5)
             body = "".join(self.rng.choice("0O1lIabef") for _ in range(length))
             return f"_0x{body}"

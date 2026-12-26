@@ -8,6 +8,7 @@ from ..ciphers import (
     BytecodeCipher,
     SynthesizedByteCircuit,
     SynthesizedRollingState,
+    build_ident_keybind_js,
     derive_pack_key_words,
     emit_pack_key_kdf_js,
     imul32,
@@ -2281,6 +2282,12 @@ class Level5BytecodeVMCompiler:
             f"(Function.prototype.toString.call(Math.imul).indexOf({v_nt})<0))!==0)&1,"
             f"{split_const_js(self.rng, self.hk_mult)})>>>0;"
         )
+        ig_setup_js, v_ig = build_ident_keybind_js(
+            self.rng,
+            n,
+            [self.vm_exec_sync_name, dec_str_fn],
+            num_sentinel_props=3,
+        )
 
         masked_base_master = (self.base_master_key ^ kw2) & 0xFFFFFFFF
 
@@ -2293,11 +2300,11 @@ class Level5BytecodeVMCompiler:
             )
             init_js = (
                 f"let {mkey_var}=0;"
-                f"{{let {v_ch}={split_const_js(self.rng, self.chk_basis)};"
+                f"{{{ig_setup_js}let {v_ch}={split_const_js(self.rng, self.chk_basis)};"
                 f"for(let {v_ci}=0;{v_ci}<{bc_var}.length;{v_ci}++)"
                 f"{v_ch}=Math.imul({v_ch}^{bc_var}[{v_ci}],{split_const_js(self.rng, self.chk_mult)})>>>0;"
                 f"{ab_setup_js}{hk_setup_js}"
-                f"{mkey_var}=({split_const_js(self.rng, masked_base_master)}^({v_ch}^{split_const_js(self.rng, expected_bc_hash)})^{v_ab}^{v_hk})>>>0;}}"
+                f"{mkey_var}=({split_const_js(self.rng, masked_base_master)}^({v_ch}^{split_const_js(self.rng, expected_bc_hash)})^{v_ab}^{v_hk}^{v_ig})>>>0;}}"
                 f"{hot_decl_js}"
                 f"const {meta_var}=[{meta_entries_js}];"
             )
@@ -2344,11 +2351,12 @@ class Level5BytecodeVMCompiler:
             f"if(!{v_raw_k})return;"
             f"{kdf_js}"
             f"{bc_dec_lazy}{str_dec_lazy}"
+            f"{ig_setup_js}"
             f"let {v_ch}={split_const_js(self.rng, self.chk_basis)};"
             f"for(let {v_ci}=0;{v_ci}<{bc_var}.length;{v_ci}++)"
             f"{v_ch}=Math.imul({v_ch}^{bc_var}[{v_ci}],{split_const_js(self.rng, self.chk_mult)})>>>0;"
             f"{ab_setup_js}{hk_setup_js}"
-            f"{mkey_var}=({split_const_js(self.rng, masked_base_master)}^{kw_arr}[2]^({v_ch}^{split_const_js(self.rng, expected_bc_hash)})^{v_ab}^{v_hk})>>>0;"
+            f"{mkey_var}=({split_const_js(self.rng, masked_base_master)}^{kw_arr}[2]^({v_ch}^{split_const_js(self.rng, expected_bc_hash)})^{v_ab}^{v_hk}^{v_ig})>>>0;"
             f"{hot_vars_init}"
             f"{unlocked_flag}=!0;"
             f"}}"

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import ast_nodes as ast
 from .parser import parse_js
@@ -68,9 +68,46 @@ def random_odd_byte(rng: BuildRNG) -> int:
 
 def split_const_js(rng: BuildRNG, val_u32: int) -> str:
     v = val_u32 & 0xFFFFFFFF
-    mask = rng.rand_u32() & 0x7FFFFFFF
+    mask = rng.rand_tagged_u32()
     a = (v ^ mask) & 0xFFFFFFFF
     return f"(({hex(a)}^{hex(mask)})>>>0)"
+
+
+def build_ident_keybind_js(
+    rng: BuildRNG,
+    names: NameGenerator,
+    bound_fn_idents: Sequence[str],
+    num_sentinel_props: int = 3,
+) -> Tuple[str, str]:
+    drift_var = names.next_name("ig")
+    obj_var = names.next_name("io")
+    cat_var = names.next_name("ic")
+    key_var = names.next_name("ik")
+    idx_var = names.next_name("ii")
+
+    prop_names = [names.next_name("sp") for _ in range(num_sentinel_props)]
+    prop_vals = [rng.randint(1, 251) for _ in range(num_sentinel_props)]
+    basis = rng.rand_u32() | 1
+    mult = random_odd_u32(rng)
+
+    expected_concat = "".join(bound_fn_idents) + "".join(prop_names)
+    h = basis & 0xFFFFFFFF
+    for ch in expected_concat:
+        h = imul32(h ^ ord(ch), mult)
+
+    obj_props_js = ",".join(f"{pn}:{pv}" for pn, pv in zip(prop_names, prop_vals))
+    fn_name_cat_js = "+".join(f"{fn_id}.name" for fn_id in bound_fn_idents) if bound_fn_idents else '""'
+
+    setup_js = (
+        f"let {drift_var}={split_const_js(rng, basis)};"
+        f"{{const {obj_var}={{{obj_props_js}}};"
+        f"let {cat_var}={fn_name_cat_js};"
+        f"for(const {key_var} in {obj_var}){cat_var}+={key_var};"
+        f"for(let {idx_var}=0;{idx_var}<{cat_var}.length;{idx_var}++)"
+        f"{drift_var}=Math.imul({drift_var}^{cat_var}.charCodeAt({idx_var}),{split_const_js(rng, mult)})>>>0;"
+        f"{drift_var}=({drift_var}^{split_const_js(rng, h)})>>>0;}}"
+    )
+    return setup_js, drift_var
 
 
 @dataclass
@@ -387,7 +424,7 @@ class DynamicKeyScheduleSpec:
             xs1=s1,
             xs2=s2,
             xs3=s3,
-            decoys=[rng.rand_u32() for _ in range(rng.randint(5, 8))],
+            decoys=[rng.rand_tagged_u32() for _ in range(rng.randint(5, 8))],
             klen=klen,
         )
 
@@ -457,6 +494,7 @@ class Level1StringVault:
         p_bytes = self.names.next_name("b")
         p_k = self.names.next_name("k")
         p_out = self.names.next_name("o")
+        ig_js, ig_var = build_ident_keybind_js(self.rng, self.names, [self.decoder_name], num_sentinel_props=2)
         entries_js = ",".join(f'"{e}"' for e in self._entries)
         js = (
             f"const {self.table_name}=[{entries_js}],{self.cache_name}=[];"
@@ -466,11 +504,12 @@ class Level1StringVault:
             f"if({p_out}!==void 0)return {p_out};"
             f"const {p_raw}={self.table_name}[{p_idx}],{p_bytes}=[];"
             f"for(let {p_k}=0;{p_k}<{p_raw}.length;{p_k}+=2)"
-            f"{p_bytes}.push(parseInt({p_raw}.slice({p_k},{p_k}+2),16)^{hex(self.xor_key)}^(({p_bytes}.length+{p_idx})&255));"
+            f"{p_bytes}.push(parseInt({p_raw}.slice({p_k},{p_k}+2),16)^({hex(self.xor_key)}^({ig_var}&255))^(({p_bytes}.length+{p_idx})&255));"
             f"{p_out}=\"\";"
             f"if({p_bytes}[0]===0){{for(let {p_k}=1;{p_k}<{p_bytes}.length;{p_k}++){p_out}+=String.fromCharCode({p_bytes}[{p_k}]);}}"
             f"else{{for(let {p_k}=1;{p_k}<{p_bytes}.length;{p_k}+=2){p_out}+=String.fromCharCode({p_bytes}[{p_k}]|({p_bytes}[{p_k}+1]<<8));}}"
             f"return {self.cache_name}[{p_idx}]={p_out};}}"
+            f"{ig_js}"
         )
         return parse_js(js, "<l1_vault>").body
 
@@ -595,6 +634,7 @@ class RollingChunkStringVault:
             parts.append(f"const {self.key_name}=[{key_js}],{self.opaque_var_name}={hex(self.opaque_value)};")
 
         if self._chunk_pool:
+            ig_js, ig_var = build_ident_keybind_js(self.rng, self.names, [self.decoder_name], num_sentinel_props=2)
             entries_js = ",".join(f'"{e}"' for e in encrypted_entries)
             parts.append(
                 f"const {self.alpha_name}=\"{self.alphabet}\",{self.rev_name}=[],{self.table_name}=[{entries_js}],{self.cache_name}=[];"
@@ -610,12 +650,13 @@ class RollingChunkStringVault:
                 f"{v_bits}+=6;"
                 f"if({v_bits}>=8){{{v_bits}-=8;"
                 f"const {v_c}=({v_buf}>>{v_bits})&255,{v_h}={v_arr}.length;"
-                f"{v_arr}.push(((({v_c}>>>{self.rot_amount})|({v_c}<<{8 - self.rot_amount}))&255)^{self.key_name}[({v_h}+{v_idx})%{self.klen}]^(({v_h}*{self.pos_salt})&255));"
+                f"{v_arr}.push(((({v_c}>>>{self.rot_amount})|({v_c}<<{8 - self.rot_amount}))&255)^({self.key_name}[({v_h}+{v_idx})%{self.klen}]^({ig_var}&255))^(({v_h}*{self.pos_salt})&255));"
                 f"}}}}"
                 f"{v_out}=\"\";"
                 f"if({v_arr}[0]===0){{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}++){v_out}+=String.fromCharCode({v_arr}[{v_i}]);}}"
                 f"else{{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}+=2){v_out}+=String.fromCharCode({v_arr}[{v_i}]|({v_arr}[{v_i}+1]<<8));}}"
                 f"return {self.cache_name}[{v_idx}]={v_out};}}"
+                f"{ig_js}"
             )
 
         return parse_js("".join(parts), "<l2_l3_vault>").body
@@ -905,6 +946,7 @@ class _PolyDecoderUnit:
                 f"{v_ar}[{v_i}]={v_q};}}"
             )
 
+        ig_js, ig_var = build_ident_keybind_js(self.rng, n, [self.fn_name], num_sentinel_props=2)
         fn_js = (
             f"function {self.fn_name}({v_x}){{"
             f"{v_x}=({v_x}^{hex(self.index_xor)})-{hex(self.index_offset)};"
@@ -920,6 +962,8 @@ class _PolyDecoderUnit:
             f"if({v_ar}[0]===0){{for(let {v_i}=1;{v_i}<{v_ar}.length;{v_i}++){v_o}+=String.fromCharCode({v_ar}[{v_i}]);}}"
             f"else{{for(let {v_i}=1;{v_i}<{v_ar}.length;{v_i}+=2){v_o}+=String.fromCharCode({v_ar}[{v_i}]|({v_ar}[{v_i}+1]<<8));}}"
             f"return {t_cac}[{v_x}]={v_o};}}"
+            f"{ig_js}"
+            f"if({ig_var})for(let {v_i}=0;{v_i}<{self.klen};{v_i}++){t_key}[{v_i}]^={ig_var}&255;"
         )
         return parse_js(header_js + fn_js, f"<l4_poly_{self.recipe_id}>").body
 

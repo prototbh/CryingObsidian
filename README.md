@@ -1,5 +1,10 @@
 # CryingObsidian v3.0
 
+[![Creator: prototbh](https://img.shields.io/badge/Creator-prototbh-9b4dff?style=flat-square&logo=github)](https://github.com/prototbh)
+[![Built With: Google Antigravity](https://img.shields.io/badge/Built%20With-Google%20Antigravity-4285F4?style=flat-square&logo=google&logoColor=white)](https://antigravity.google)
+![Target: Minecraft Bedrock QuickJS](https://img.shields.io/badge/Bedrock-QuickJS%20%26%20Pack%20Armor-14b8a6?style=flat-square)
+![Python: 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
+
 **Standalone Python AST Bundler, Polymorphic Multi-VM Compiler, Bedrock Asset Armor, and Key-Locked Recovery CLI for Minecraft Bedrock Edition (`.mcpack` / `.mcaddon` / `.js`)**
 
 CryingObsidian is a custom protection suite built from scratch in Python for Minecraft Bedrock Edition Script API addons and resource packs. It compiles and virtualizes JavaScript directly for Bedrock's QuickJS engine while armoring textures, JSON-UI, geometries, animations, render controllers, and Molang variables across the entire pack.
@@ -63,6 +68,14 @@ When encrypting any `.mcpack` or `.mcaddon` (including pure Resource Packs with 
 - **Homoglyph JSON Filename Scrambling & Cereal-Safe Minification:** Scrambles unreferenced filenames inside directory-scanned folders (`entities/`, `entity/`, `items/`, `blocks/`, `recipes/`, `spawn_rules/`, `animations/`, `animation_controllers/`, `render_controllers/`, `models/`, `particles/`, `attachables/`, `fogs/`, `dialogue/`) and minifies all JSONC files to single-line ASCII-key output stripping `//` and `/* */` comments and trailing commas.
 - **Binary `scripts/*.colock` Honeypots & Metadata Hygiene:** Places high-entropy `COLOCK` decoy files beside the bundled `.js` entry script, strips `tEXt`/`zTXt`/`iTXt`/`tIME` authorship metadata from remaining PNGs, and strips `#` comments from `.mcfunction` files.
 
+### 3. Multi-Signal Forensic Detection & Unremovable Watermarks (`detect`)
+
+CryingObsidian includes a built-in forensic scanner (`[3] Detect` in interactive mode or `python crying_obsidian.py detect <path>`) to verify whether any `.mcpack`, `.mcaddon`, `.zip`, or `.js` file was protected with CryingObsidian:
+
+- **Cryptographic Subspace Identifiers & Constants:** Generated JS identifiers, 32-bit XOR/key-schedule masks, JSON homoglyph filenames, and scrambled RP/Molang identifiers look completely random to humans and other tools, but sit inside verifiable SHA-256 mathematical subspaces (`~0.4%` random chance vs `85% to 100%` hit rate on CryingObsidian builds).
+- **Execution-Bound Identifier Key Lock (Unremovable):** Every level binds runtime `Function.prototype.name` and sentinel object property keys directly into the string vault and Level 5 VM master rolling keys using branchless XOR key derivation. If someone reads the open-source code and runs an AST renamer (such as Terser or Babel) to scrub the identifier subspace tags, the decryption keys silently drift into garbage and the script stops working.
+- **Multi-Flag Corroboration & Fallback Structural Forensics:** A target never pops positive on a single weak heuristic. The detector evaluates up to 9 independent signals (identifier subspace, 32-bit constant subspace, runtime `.name` key-lock circuits, dual-width UTF-16 + custom-64/S-box cipher ASTs, Multi-VM / nested XOR-CFF AST topologies, cross-VM anti-beautify & anti-hook circuits, 32-bit `.tga` + troll `.png` pairs, subspace-tagged RP/Molang symbols, and `COLOCK`/`COVAULT3` records) and requires at least 2 independent flags to match. Even if every identifier in a script is manually scrubbed, the AST cipher and VM/CFF structural analyzers still detect CryingObsidian and report the tamper attempt.
+
 ---
 
 ## Installation
@@ -91,10 +104,11 @@ Launch with no arguments (or `-i` / `--interactive`) to open the 24-bit ANSI Cry
 python crying_obsidian.py
 ```
 
-1. Select **`[1] Encrypt`** or **`[2] Decrypt`**.
+1. Select **`[1] Encrypt`**, **`[2] Decrypt`**, or **`[3] Detect`**.
 2. Drag and drop your `.mcpack`, `.mcaddon`, `.js`, or `.covault` file into the terminal (surrounding quotes and PowerShell `& '...'` prefixes are cleaned automatically).
 3. **To Encrypt:** Choose a Protection Level (`1` to `5`, default `5`) and press Enter to generate a fresh **128-bit cryptographic recovery key** (or type your own custom key). Save the printed recovery key if you ever want to restore the original pack.
 4. **To Decrypt:** Enter your recovery key to verify the `HMAC-SHA256` authentication tag and restore `<name>_decrypted.<ext>` byte-for-byte.
+5. **To Detect:** Instantly runs a multi-layer AST, subspace, and archive forensic scan reporting confidence percentage, matched forensic flags, estimated protection level (`L1` to `L5`), synthesized VM count, and Pack Armor status.
 
 ### CLI Examples
 
@@ -107,6 +121,10 @@ python crying_obsidian.py encrypt MyAddon.mcaddon -l 5 -s "MyOwnerRecoveryKey#20
 
 # Restore an encrypted .mcpack, .mcaddon, .js, or .covault back to the exact original source
 python crying_obsidian.py decrypt MyAddon_crying_obsidian_L5.mcaddon --key "MyOwnerRecoveryKey#2026"
+
+# Forensically scan any .mcpack, .mcaddon, or .js to check if it was protected with CryingObsidian
+python crying_obsidian.py detect SuspiciousPack.mcaddon
+python crying_obsidian.py detect SuspiciousScript.js --json
 
 # Encrypt scripts only without non-JS Pack Armor
 python crying_obsidian.py encrypt MyAddon.mcpack -l 5 --no-armor --verify
@@ -147,6 +165,13 @@ python crying_obsidian.py encrypt MyRealmPack.mcpack -l 5 --pack-key "MyRealmSec
 | `-k`, `--key <KEY>` | Build / recovery key (or `--pack-key` secret if compiled with external key lock). |
 | `-o`, `--output <PATH>` | Custom restored output path. Defaults to `<name>_decrypted.<ext>`. |
 
+#### `detect`
+
+| Flag | Description |
+| :--- | :--- |
+| `input` | Target `.mcpack`, `.mcaddon`, `.zip`, `.js`, or `.covault` file to scan. |
+| `--json` | Output the full forensic report and per-flag evidence as machine-readable JSON. |
+
 ---
 
 ## Project Layout
@@ -158,6 +183,7 @@ CryingObsidian/
 ├── crying_obsidian/
 │   ├── ui.py                         # 24-bit ANSI Crying Obsidian palette, pixel icon & step cards
 │   ├── armor.py                      # Pure-Python PNG->TGA + troll PNG, RP/Molang & JSON pack armor
+│   ├── detector.py                   # Multi-signal subspace, AST cipher/VM & archive forensic scanner
 │   ├── vault.py                      # ChaCha20 + PBKDF2-HMAC-SHA256 authenticated recovery vault
 │   ├── ast_nodes.py                  # Mutable ES2022+ AST dataclasses & recursive ASTTransformer
 │   ├── parser.py                     # tree-sitter-javascript CST to AST lowerer
@@ -186,3 +212,9 @@ CryingObsidian/
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+---
+
+## Author & Attribution
+
+Created, architected, and owned by **[prototbh](https://github.com/prototbh)**. Built in collaboration with **[Google Antigravity](https://antigravity.google)**.

@@ -14,7 +14,7 @@ import zlib
 
 from . import ast_nodes as ast
 from .parser import parse_js
-from .rng import BuildRNG, NameGenerator
+from .rng import BuildRNG, NameGenerator, is_co_tagged_rp_symbol
 from .ui import Palette, _BLOCK_PIXELS
 from .vault import EMBEDDED_VAULT_ENTRY
 
@@ -890,12 +890,15 @@ def _make_molang_id_generator(rng: BuildRNG, reserved_lower: Optional[Set[str]] 
     heads = ("l", "o")
     chars = ("l", "1", "o", "0")
 
-    def _next(length: int = 8) -> str:
-        while True:
-            cand = rng.choice(heads) + "".join(rng.choice(chars) for _ in range(length - 1))
-            if cand not in used:
+    def _next(length: int = 9) -> str:
+        eff_len = max(9, length)
+        for attempt in range(50000):
+            grow = attempt // 4096
+            cand = rng.choice(heads) + "".join(rng.choice(chars) for _ in range(eff_len + grow - 1))
+            if cand not in used and is_co_tagged_rp_symbol(cand):
                 used.add(cand)
                 return cand
+        raise RuntimeError("Exhausted RP symbol subspace")
 
     return _next
 

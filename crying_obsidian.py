@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import sys
 from typing import List, Optional, Sequence, Set, Tuple
 
 from crying_obsidian import __version__
 from crying_obsidian.armor import PackArmorStats
+from crying_obsidian.detector import detect_target, format_detection_report
 from crying_obsidian.packager import decrypt_target, process_target, strip_drag_and_drop_path
 from crying_obsidian.pipeline import LEVEL_NAMES
 from crying_obsidian import ui
@@ -16,6 +18,7 @@ from crying_obsidian.verifier import VerificationError, fmt_bytes, format_summar
 _MODE_CHOICES: Tuple[Tuple[str, str, str], ...] = (
     ("1", "Encrypt", "Obfuscate & virtualize .mcpack, .mcaddon, or .js"),
     ("2", "Decrypt", "Restore original pack or script with recovery key"),
+    ("3", "Detect", "Forensic scan to check if a pack or script uses CryingObsidian"),
     ("Q", "Quit", "Exit CryingObsidian"),
 )
 
@@ -62,16 +65,46 @@ def _run_interactive_session(
     mode_card = ui.render_menu_box("Select Mode", _MODE_CHOICES)
     while mode is None:
         _draw_step(card=mode_card, notice=notice)
-        choice = input(ui.prompt_label("Mode", "1 = Encrypt, 2 = Decrypt")).strip().lower()
+        choice = input(ui.prompt_label("Mode", "1 = Encrypt, 2 = Decrypt, 3 = Detect")).strip().lower()
         if choice in ("1", "e", "enc", "encrypt", ""):
             mode = "encrypt"
         elif choice in ("2", "d", "dec", "decrypt"):
             mode = "decrypt"
+        elif choice in ("3", "det", "detect", "scan"):
+            mode = "detect"
         elif choice in ("q", "quit", "exit"):
             ui.clear_screen()
             return 0
         else:
-            notice = ui.status_warn("Enter 1 for Encrypt, 2 for Decrypt, or Q to quit.")
+            notice = ui.status_warn("Enter 1 for Encrypt, 2 for Decrypt, 3 for Detect, or Q to quit.")
+
+    if mode == "detect":
+        in_path = preset_input or _prompt_file(
+            "Target path",
+            "Detect Target",
+            (
+                ("Mode", "Detect"),
+                ("Accepts", ".mcpack, .mcaddon, .zip, .js, or .covault"),
+            ),
+        )
+        scan_card = ui.render_step_box(
+            "Forensic Analysis",
+            (
+                ("Mode", "Detect"),
+                ("Target", Path(in_path).name),
+            ),
+        )
+        _draw_step(card=scan_card, notice=ui.status_info("Running multi-layer AST, subspace & archive forensics..."))
+        try:
+            report = detect_target(in_path)
+        except (FileNotFoundError, ValueError) as exc:
+            _draw_step(card=scan_card)
+            print(ui.status_err(str(exc)), file=sys.stderr)
+            return 1
+
+        _draw_step()
+        print(format_detection_report(report))
+        return 0
 
     if mode == "decrypt":
         in_path = preset_input or _prompt_file(
@@ -292,6 +325,26 @@ def _run_decrypt_cli(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_detect_cli(args: argparse.Namespace) -> int:
+    if args.input is None:
+        if sys.stdin.isatty():
+            return _run_interactive_session("detect", None, None, None)
+        print(ui.status_err("detect requires an input path."), file=sys.stderr)
+        return 1
+
+    try:
+        report = detect_target(args.input)
+    except (FileNotFoundError, ValueError) as exc:
+        print(ui.status_err(str(exc)), file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_detection_report(report))
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
 
@@ -321,15 +374,28 @@ def main(argv: Optional[List[str]] = None) -> int:
             prog="crying_obsidian.py",
             description="CryingObsidian — Minecraft Bedrock (.mcpack / .mcaddon / .js) QuickJS Protection CLI",
         )
-        sub = root.add_subparsers(dest="command", metavar="{encrypt,decrypt}")
+        sub = root.add_subparsers(dest="command", metavar="{encrypt,decrypt,detect}")
         enc_p = sub.add_parser("encrypt", help="Encrypt, bundle, and virtualize a pack or JS module")
         _add_encrypt_args(enc_p)
         dec_p = sub.add_parser("decrypt", help="Decrypt and restore an artifact using its recovery key")
         dec_p.add_argument("input", nargs="?", help="Encrypted .mcpack, .mcaddon, .js, or .covault file")
         dec_p.add_argument("-k", "--key", type=str, default=None, help="Recovery / Build key")
         dec_p.add_argument("-o", "--output", type=str, default=None, help="Custom output path")
+        det_p = sub.add_parser("detect", help="Forensically detect if a pack or script uses CryingObsidian")
+        det_p.add_argument("input", nargs="?", help="Target .mcpack, .mcaddon, .zip, .js, or .covault file")
+        det_p.add_argument("--json", action="store_true", help="Emit machine-readable JSON forensic report")
         root.print_help()
         return 0
+
+    if first == "detect":
+        det_parser = argparse.ArgumentParser(prog="crying_obsidian.py detect")
+        det_parser.add_argument("input", nargs="?", help="Target .mcpack, .mcaddon, .zip, .js, or .covault file")
+        det_parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON forensic report")
+        try:
+            return _run_detect_cli(det_parser.parse_args(raw_args[1:]))
+        except (EOFError, KeyboardInterrupt):
+            print("\n" + ui.status_warn("Cancelled."))
+            return 1
 
     if first == "decrypt":
         dec_parser = argparse.ArgumentParser(prog="crying_obsidian.py decrypt")
