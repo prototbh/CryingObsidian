@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import hmac
+import struct
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import ast_nodes as ast
 from .parser import parse_js
-from .rng import BuildRNG, NameGenerator
+from .rng import BuildRNG, NameGenerator, hkdf_expand_sha256
+from .vault import chacha20_xor
 
 _SAFE_ALPHABET_POOL = (
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -108,6 +112,42 @@ def build_ident_keybind_js(
         f"{drift_var}=({drift_var}^{split_const_js(rng, h)})>>>0;}}"
     )
     return setup_js, drift_var
+
+
+def build_ident_keybind_entangled_js(
+    rng: BuildRNG,
+    names: NameGenerator,
+    bound_fn_idents: Sequence[str],
+    num_sentinel_props: int = 3,
+) -> Tuple[str, str, int]:
+    acc_var = names.next_name("ig")
+    obj_var = names.next_name("io")
+    cat_var = names.next_name("ic")
+    key_var = names.next_name("ik")
+    idx_var = names.next_name("ii")
+
+    prop_names = [names.next_name("sp") for _ in range(num_sentinel_props)]
+    prop_vals = [rng.randint(1, 251) for _ in range(num_sentinel_props)]
+    basis = rng.rand_u32() | 1
+    mult = random_odd_u32(rng)
+
+    expected_concat = "".join(bound_fn_idents) + "".join(prop_names)
+    h = basis & 0xFFFFFFFF
+    for ch in expected_concat:
+        h = imul32(h ^ ord(ch), mult)
+
+    obj_props_js = ",".join(f"{pn}:{pv}" for pn, pv in zip(prop_names, prop_vals))
+    fn_name_cat_js = "+".join(f"{fn_id}.name" for fn_id in bound_fn_idents) if bound_fn_idents else '""'
+
+    setup_js = (
+        f"let {acc_var}={split_const_js(rng, basis)};"
+        f"{{const {obj_var}={{{obj_props_js}}};"
+        f"let {cat_var}={fn_name_cat_js};"
+        f"for(const {key_var} in {obj_var}){cat_var}+={key_var};"
+        f"for(let {idx_var}=0;{idx_var}<{cat_var}.length;{idx_var}++)"
+        f"{acc_var}=Math.imul({acc_var}^{cat_var}.charCodeAt({idx_var}),{split_const_js(rng, mult)})>>>0;}}"
+    )
+    return setup_js, acc_var, (h & 0xFFFFFFFF)
 
 
 @dataclass
@@ -213,13 +253,13 @@ class SynthesizedByteCircuit:
             elif g.kind == "ADD_RK_SH":
                 stmts.append(f"{b_var}=({b_var}-(({rk_var}>>>{g.p1})&255))&255;")
             elif g.kind == "SUB_POS_ODD":
-                stmts.append(f"{b_var}=({b_var}+(Math.imul({pos_var},{hex(g.p1)})&255))&255;")
+                stmts.append(f"{b_var}=({b_var}+(ViewPos*{hex(g.p1)}&255))&255;".replace("ViewPos", f"({pos_var})"))
             elif g.kind == "XOR_POS_IMUL":
-                stmts.append(f"{b_var}=({b_var}^((Math.imul({pos_var},{hex(g.p1)})>>>{g.p2})&255))&255;")
+                stmts.append(f"{b_var}=({b_var}^(((({pos_var})*{hex(g.p1)})>>>{g.p2})&255))&255;")
             elif g.kind == "ROL_CONST":
                 stmts.append(f"{b_var}=(({b_var}>>>{g.p1})|({b_var}<<{8 - g.p1}))&255;")
             elif g.kind == "MUL_ODD":
-                stmts.append(f"{b_var}=(Math.imul({b_var},{hex(g.p2)})&255);")
+                stmts.append(f"{b_var}=(({b_var}*{hex(g.p2)})&255);")
             elif g.kind == "NIBBLE_SWAP":
                 stmts.append(f"{b_var}=(({b_var}<<4)|({b_var}>>>4))&255;")
             elif g.kind == "ADD_CONST":
@@ -256,20 +296,20 @@ class SynthesizedRollingState:
 
     def emit_step_js(self, rk_var: str, val_var: str, pc_var: str) -> str:
         if self.topology == 0:
-            return f"{rk_var}=(Math.imul({rk_var}^{val_var},{hex(self.m1)})+{hex(self.add_c)}+({pc_var}&255))&65535;"
+            return f"{rk_var}=((({rk_var}^{val_var})*{hex(self.m1)})+{hex(self.add_c)}+({pc_var}&255))&65535;"
         if self.topology == 1:
             return (
                 f"{rk_var}=((({rk_var}<<{self.rot})|({rk_var}>>>{16 - self.rot}))&65535);"
-                f"{rk_var}=(Math.imul({rk_var}+{val_var}+({pc_var}&255),{hex(self.m1)})^{hex(self.add_c)})&65535;"
+                f"{rk_var}=((({rk_var}+{val_var}+({pc_var}&255))*{hex(self.m1)})^{hex(self.add_c)})&65535;"
             )
         if self.topology == 2:
             return (
-                f"{rk_var}=((({rk_var}>>>8)&255)|((((({rk_var}&255)^((Math.imul((({rk_var}>>>8)&255)^{val_var},{hex(self.m1)})+({pc_var}&255)+{hex(self.add_c)})&255))&255))<<8))&65535;"
+                f"{rk_var}=((({rk_var}>>>8)&255)|((((({rk_var}&255)^((((({rk_var}>>>8)&255)^{val_var})*{hex(self.m1)}+({pc_var}&255)+{hex(self.add_c)})&255))&255))<<8))&65535;"
             )
         return (
-            f"{rk_var}=({rk_var}+Math.imul({val_var}^({pc_var}&255),{hex(self.m2)})+{hex(self.add_c)})&65535;"
+            f"{rk_var}=({rk_var}+(({val_var}^({pc_var}&255))*{hex(self.m2)})+{hex(self.add_c)})&65535;"
             f"{rk_var}^=({rk_var}<<7)&65535;{rk_var}^={rk_var}>>>9;"
-            f"{rk_var}=Math.imul({rk_var},{hex(self.m1)})&65535;"
+            f"{rk_var}=(({rk_var}*{hex(self.m1)})&65535);"
         )
 
 
@@ -636,28 +676,49 @@ class RollingChunkStringVault:
         if self._chunk_pool:
             ig_js, ig_var = build_ident_keybind_js(self.rng, self.names, [self.decoder_name], num_sentinel_props=2)
             entries_js = ",".join(f'"{e}"' for e in encrypted_entries)
-            parts.append(
-                f"const {self.alpha_name}=\"{self.alphabet}\",{self.rev_name}=[],{self.table_name}=[{entries_js}],{self.cache_name}=[];"
-                f"for(let {v_i}=0;{v_i}<64;{v_i}++){self.rev_name}[{self.alpha_name}.charCodeAt({v_i})]={v_i};"
-                f"function {self.decoder_name}({v_idx}){{"
-                f"{v_idx}-={hex(self.index_offset)};"
-                f"let {v_out}={self.cache_name}[{v_idx}];"
-                f"if({v_out}!==void 0)return {v_out};"
-                f"const {v_str}={self.table_name}[{v_idx}],{v_arr}=[];"
-                f"let {v_buf}=0,{v_bits}=0;"
-                f"for(let {v_i}=0;{v_i}<{v_str}.length;{v_i}++){{"
-                f"{v_buf}=({v_buf}<<6)|{self.rev_name}[{v_str}.charCodeAt({v_i})];"
-                f"{v_bits}+=6;"
-                f"if({v_bits}>=8){{{v_bits}-=8;"
-                f"const {v_c}=({v_buf}>>{v_bits})&255,{v_h}={v_arr}.length;"
-                f"{v_arr}.push(((({v_c}>>>{self.rot_amount})|({v_c}<<{8 - self.rot_amount}))&255)^({self.key_name}[({v_h}+{v_idx})%{self.klen}]^({ig_var}&255))^(({v_h}*{self.pos_salt})&255));"
-                f"}}}}"
-                f"{v_out}=\"\";"
-                f"if({v_arr}[0]===0){{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}++){v_out}+=String.fromCharCode({v_arr}[{v_i}]);}}"
-                f"else{{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}+=2){v_out}+=String.fromCharCode({v_arr}[{v_i}]|({v_arr}[{v_i}+1]<<8));}}"
-                f"return {self.cache_name}[{v_idx}]={v_out};}}"
-                f"{ig_js}"
-            )
+            if self.dynamic_key:
+                parts.append(
+                    f"const {self.alpha_name}=\"{self.alphabet}\",{self.rev_name}=[],{self.table_name}=[{entries_js}];"
+                    f"for(let {v_i}=0;{v_i}<64;{v_i}++){self.rev_name}[{self.alpha_name}.charCodeAt({v_i})]={v_i};"
+                    f"function {self.decoder_name}({v_idx}){{"
+                    f"{v_idx}-={hex(self.index_offset)};"
+                    f"const {v_str}={self.table_name}[{v_idx}],{v_arr}=[];"
+                    f"let {v_buf}=0,{v_bits}=0,{v_out}=\"\";"
+                    f"for(let {v_i}=0;{v_i}<{v_str}.length;{v_i}++){{"
+                    f"{v_buf}=({v_buf}<<6)|{self.rev_name}[{v_str}.charCodeAt({v_i})];"
+                    f"{v_bits}+=6;"
+                    f"if({v_bits}>=8){{{v_bits}-=8;"
+                    f"const {v_c}=({v_buf}>>{v_bits})&255,{v_h}={v_arr}.length;"
+                    f"{v_arr}.push(((({v_c}>>>{self.rot_amount})|({v_c}<<{8 - self.rot_amount}))&255)^({self.key_name}[({v_h}+{v_idx})%{self.klen}]^({ig_var}&255))^(({v_h}*{self.pos_salt})&255));"
+                    f"}}}}"
+                    f"if({v_arr}[0]===0){{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}++){{{v_out}+=String.fromCharCode({v_arr}[{v_i}]);{v_arr}[{v_i}]=0;}}}}"
+                    f"else{{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}+=2){{{v_out}+=String.fromCharCode({v_arr}[{v_i}]|({v_arr}[{v_i}+1]<<8));{v_arr}[{v_i}]=0;{v_arr}[{v_i}+1]=0;}}}}"
+                    f"{v_arr}.length=0;return {v_out};}}"
+                    f"{ig_js}"
+                )
+            else:
+                parts.append(
+                    f"const {self.alpha_name}=\"{self.alphabet}\",{self.rev_name}=[],{self.table_name}=[{entries_js}],{self.cache_name}=[];"
+                    f"for(let {v_i}=0;{v_i}<64;{v_i}++){self.rev_name}[{self.alpha_name}.charCodeAt({v_i})]={v_i};"
+                    f"function {self.decoder_name}({v_idx}){{"
+                    f"{v_idx}-={hex(self.index_offset)};"
+                    f"let {v_out}={self.cache_name}[{v_idx}];"
+                    f"if({v_out}!==void 0)return {v_out};"
+                    f"const {v_str}={self.table_name}[{v_idx}],{v_arr}=[];"
+                    f"let {v_buf}=0,{v_bits}=0;"
+                    f"for(let {v_i}=0;{v_i}<{v_str}.length;{v_i}++){{"
+                    f"{v_buf}=({v_buf}<<6)|{self.rev_name}[{v_str}.charCodeAt({v_i})];"
+                    f"{v_bits}+=6;"
+                    f"if({v_bits}>=8){{{v_bits}-=8;"
+                    f"const {v_c}=({v_buf}>>{v_bits})&255,{v_h}={v_arr}.length;"
+                    f"{v_arr}.push(((({v_c}>>>{self.rot_amount})|({v_c}<<{8 - self.rot_amount}))&255)^({self.key_name}[({v_h}+{v_idx})%{self.klen}]^({ig_var}&255))^(({v_h}*{self.pos_salt})&255));"
+                    f"}}}}"
+                    f"{v_out}=\"\";"
+                    f"if({v_arr}[0]===0){{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}++){v_out}+=String.fromCharCode({v_arr}[{v_i}]);}}"
+                    f"else{{for(let {v_i}=1;{v_i}<{v_arr}.length;{v_i}+=2){v_out}+=String.fromCharCode({v_arr}[{v_i}]|({v_arr}[{v_i}+1]<<8));}}"
+                    f"return {self.cache_name}[{v_idx}]={v_out};}}"
+                    f"{ig_js}"
+                )
 
         return parse_js("".join(parts), "<l2_l3_vault>").body
 
@@ -885,7 +946,7 @@ class _PolyDecoderUnit:
         entries_js = ",".join(f'"{e}"' for e in encoded_table)
         header_js = (
             self.sched.emit_js(self.rng, t_decoy, t_key, v_h, v_i)
-            + f"const {t_alp}=\"{self.alphabet}\",{t_rev}=[],{t_tbl}=[{entries_js}],{t_cac}=[];"
+            + f"const {t_alp}=\"{self.alphabet}\",{t_rev}=[],{t_tbl}=[{entries_js}];"
             f"for(let {v_i}=0;{v_i}<64;{v_i}++){t_rev}[{t_alp}.charCodeAt({v_i})]={v_i};"
         )
 
@@ -950,18 +1011,15 @@ class _PolyDecoderUnit:
         fn_js = (
             f"function {self.fn_name}({v_x}){{"
             f"{v_x}=({v_x}^{hex(self.index_xor)})-{hex(self.index_offset)};"
-            f"let {v_o}={t_cac}[{v_x}];"
-            f"if({v_o}!==void 0)return {v_o};"
             f"const {v_s}={t_tbl}[{v_x}],{v_ar}=[];"
-            f"let {v_b}=0,{v_bt}=0;"
+            f"let {v_b}=0,{v_bt}=0,{v_o}=\"\";"
             f"for(let {v_i}=0;{v_i}<{v_s}.length;{v_i}++){{"
             f"{v_b}=({v_b}<<6)|{t_rev}[{v_s}.charCodeAt({v_i})];{v_bt}+=6;"
             f"if({v_bt}>=8){{{v_bt}-=8;{v_ar}.push(({v_b}>>{v_bt})&255);}}}}"
             f"{decrypt_body}"
-            f"{v_o}=\"\";"
-            f"if({v_ar}[0]===0){{for(let {v_i}=1;{v_i}<{v_ar}.length;{v_i}++){v_o}+=String.fromCharCode({v_ar}[{v_i}]);}}"
-            f"else{{for(let {v_i}=1;{v_i}<{v_ar}.length;{v_i}+=2){v_o}+=String.fromCharCode({v_ar}[{v_i}]|({v_ar}[{v_i}+1]<<8));}}"
-            f"return {t_cac}[{v_x}]={v_o};}}"
+            f"if({v_ar}[0]===0){{for(let {v_i}=1;{v_i}<{v_ar}.length;{v_i}++){{{v_o}+=String.fromCharCode({v_ar}[{v_i}]);{v_ar}[{v_i}]=0;}}}}"
+            f"else{{for(let {v_i}=1;{v_i}<{v_ar}.length;{v_i}+=2){{{v_o}+=String.fromCharCode({v_ar}[{v_i}]|({v_ar}[{v_i}+1]<<8));{v_ar}[{v_i}]=0;{v_ar}[{v_i}+1]=0;}}}}"
+            f"{v_ar}.length=0;return {v_o};}}"
             f"{ig_js}"
             f"if({ig_var})for(let {v_i}=0;{v_i}<{self.klen};{v_i}++){t_key}[{v_i}]^={ig_var}&255;"
         )
@@ -1185,3 +1243,592 @@ class BytecodeCipher:
             f"{target_u8_var}=new Uint8Array({v_ar});"
             f"{''.join(rounds_js_parts)}}}"
         )
+
+
+_SHA256_IV_WORDS: Tuple[int, ...] = (
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+)
+
+_SHA256_K_WORDS: Tuple[int, ...] = (
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xf40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+)
+
+_CHACHA20_SIGMA_WORDS: Tuple[int, ...] = (
+    0x61707865, 0x3320646E, 0x79622D32, 0x6B206574,
+)
+
+PACK_KEY_PBKDF2_ITERS = 1024
+
+
+def arx_prf4(key4: Sequence[int], t0: int, t1: int) -> Tuple[int, int, int, int]:
+    k0 = key4[0] & 0xFFFFFFFF
+    k1 = key4[1] & 0xFFFFFFFF
+    k2 = key4[2] & 0xFFFFFFFF
+    k3 = key4[3] & 0xFFFFFFFF
+    w0 = t0 & 0xFFFFFFFF
+    w1 = t1 & 0xFFFFFFFF
+
+    a = (k0 ^ w0) & 0xFFFFFFFF
+    b = (k1 ^ w1) & 0xFFFFFFFF
+    c = (k2 + w0) & 0xFFFFFFFF
+    d = (k3 + w1 + 1) & 0xFFFFFFFF
+
+    for r in range(6):
+        a = (a + b + r) & 0xFFFFFFFF
+        d = rotl32(d ^ a, 16)
+        c = (c + d) & 0xFFFFFFFF
+        b = rotl32(b ^ c, 12)
+        a = (a + b) & 0xFFFFFFFF
+        d = rotl32(d ^ a, 8)
+        c = (c + d) & 0xFFFFFFFF
+        b = rotl32(b ^ c, 7)
+
+    return (
+        (a + k0) & 0xFFFFFFFF,
+        (b + k1) & 0xFFFFFFFF,
+        (c + k2) & 0xFFFFFFFF,
+        (d + k3) & 0xFFFFFFFF,
+    )
+
+
+def arx_prf_stream_xor(key16_bytes: bytes, tweak_u32: int, data: Sequence[int]) -> List[int]:
+    if len(key16_bytes) < 16:
+        raise ValueError("ARX PRF key requires at least 16 bytes")
+    key4 = struct.unpack("<4I", key16_bytes[:16])
+    out: List[int] = []
+    total = len(data)
+    blk_idx = 0
+    pos = 0
+    while pos < total:
+        words = arx_prf4(key4, tweak_u32 & 0xFFFFFFFF, blk_idx)
+        ks_block = struct.pack("<4I", *words)
+        take = min(16, total - pos)
+        for j in range(take):
+            out.append((data[pos + j] ^ ks_block[j]) & 0xFF)
+        pos += take
+        blk_idx += 1
+    return out
+
+
+def derive_pack_key_root256(passphrase: str, salt16: bytes, iterations: int = PACK_KEY_PBKDF2_ITERS) -> bytes:
+    if len(salt16) != 16:
+        raise ValueError("Pack key salt must be 16 bytes")
+    return hashlib.pbkdf2_hmac(
+        "sha256",
+        passphrase.encode("utf-8", "surrogatepass"),
+        salt16,
+        iterations,
+        dklen=32,
+    )
+
+
+def seal_authenticated_chacha20_container(
+    enc_key32: bytes,
+    mac_key32: bytes,
+    nonce12: bytes,
+    domain_str: str,
+    plaintext: bytes,
+    alphabet: str,
+) -> str:
+    if len(enc_key32) != 32 or len(mac_key32) != 32:
+        raise ValueError("Container encryption and MAC keys must be 32 bytes")
+    if len(nonce12) != 12:
+        raise ValueError("Container nonce must be 12 bytes")
+
+    ciphertext = chacha20_xor(enc_key32, nonce12, plaintext, initial_counter=1)
+    domain_bytes = domain_str.encode("utf-8")
+    mac_input = domain_bytes + struct.pack("<I", len(ciphertext)) + nonce12 + ciphertext
+    tag16 = hmac.digest(mac_key32, mac_input, "sha256")[:16]
+
+    verify_plain = chacha20_xor(enc_key32, nonce12, ciphertext, initial_counter=1)
+    assert verify_plain == plaintext
+    envelope = nonce12 + tag16 + ciphertext
+    return encode_custom64(list(envelope), alphabet)
+
+
+@dataclass
+class RuntimeCryptoSuite:
+    rng: BuildRNG
+    names: NameGenerator
+
+    u8_ctor: str = ""
+    u16_ctor: str = ""
+    u32_ctor: str = ""
+    i32_ctor: str = ""
+    ab_ctor: str = ""
+    dv_ctor: str = ""
+    arr_ctor: str = ""
+    err_ctor: str = ""
+    wset_ctor: str = ""
+    set_ctor: str = ""
+    sym_ctor: str = ""
+    bi_ctor: str = ""
+    imul_fn: str = ""
+    fcc_fn: str = ""
+    defp_fn: str = ""
+    asgn_fn: str = ""
+    keys_fn: str = ""
+    gopd_fn: str = ""
+    ts_call_fn: str = ""
+    raw_fts_ref: str = ""
+
+    fatal_set: str = ""
+    fault_fn: str = ""
+    is_fatal_fn: str = ""
+    b64_dec_fn: str = ""
+    utf8_enc_fn: str = ""
+    sha256_fn: str = ""
+    hmac_fn: str = ""
+    hkdf_fn: str = ""
+    pbkdf2_fn: str = ""
+    chacha_fn: str = ""
+    auth_dec_fn: str = ""
+    prf4_fn: str = ""
+    ct_eq16_fn: str = ""
+    struct_sig_var: str = ""
+    qjs_mode_var: str = ""
+    wmap_ctor: str = ""
+    wm_get_fn: str = ""
+    wm_set_fn: str = ""
+    expected_struct_sig: int = 0
+
+    def __post_init__(self) -> None:
+        n = self.names
+        self.u8_ctor = n.next_name("U8")
+        self.u16_ctor = n.next_name("U16")
+        self.u32_ctor = n.next_name("U32")
+        self.i32_ctor = n.next_name("I32")
+        self.ab_ctor = n.next_name("AB")
+        self.dv_ctor = n.next_name("DV")
+        self.arr_ctor = n.next_name("Ar")
+        self.err_ctor = n.next_name("Er")
+        self.wset_ctor = n.next_name("WS")
+        self.wmap_ctor = n.next_name("WM")
+        self.set_ctor = n.next_name("St")
+        self.sym_ctor = n.next_name("Sy")
+        self.bi_ctor = n.next_name("BI")
+        self.imul_fn = n.next_name("im")
+        self.fcc_fn = n.next_name("fc")
+        self.defp_fn = n.next_name("dp")
+        self.asgn_fn = n.next_name("as")
+        self.keys_fn = n.next_name("ky")
+        self.gopd_fn = n.next_name("gd")
+        self.ts_call_fn = n.next_name("tc")
+        self.raw_fts_ref = n.next_name("ft")
+        self.wm_get_fn = n.next_name("wg")
+        self.wm_set_fn = n.next_name("ws")
+
+        self.fatal_set = n.next_name("fs")
+        self.fault_fn = n.next_name("fl")
+        self.is_fatal_fn = n.next_name("if")
+        self.b64_dec_fn = n.next_name("b6")
+        self.utf8_enc_fn = n.next_name("u8e")
+        self.sha256_fn = n.next_name("sh2")
+        self.hmac_fn = n.next_name("hmc")
+        self.hkdf_fn = n.next_name("hkd")
+        self.pbkdf2_fn = n.next_name("pbk")
+        self.chacha_fn = n.next_name("c20")
+        self.auth_dec_fn = n.next_name("adc")
+        self.prf4_fn = n.next_name("prf")
+        self.ct_eq16_fn = n.next_name("ceq")
+        self.struct_sig_var = n.next_name("ssg")
+        self.qjs_mode_var = n.next_name("qjm")
+        self.sync_depth_var = n.next_name("sd")
+        self.wipe_hooks_var = n.next_name("wh")
+        self.wipe_all_fn = n.next_name("wa")
+
+    def emit_setup_js(self, mc_namespaces: Sequence[Tuple[str, str]]) -> str:
+        n = self.names
+        rng = self.rng
+
+        sha_iv_var = n.next_name("siv")
+        sha_k_var = n.next_name("skw")
+        cc_sig_var = n.next_name("csg")
+
+        tbl_alpha = make_shuffled_alphabet(rng)
+        tbl_seed = rng.rand_u32() | 1
+        tbl_mult = random_odd_u32(rng)
+        all_const_words = list(_SHA256_IV_WORDS) + list(_SHA256_K_WORDS) + list(_CHACHA20_SIGMA_WORDS)
+        assert len(all_const_words) == 76
+
+        masked_bytes: List[int] = []
+        st = tbl_seed & 0xFFFFFFFF
+        for w in all_const_words:
+            st = (imul32(st, tbl_mult) + 1) & 0xFFFFFFFF
+            mw = (w ^ st) & 0xFFFFFFFF
+            masked_bytes.extend((mw & 0xFF, (mw >> 8) & 0xFF, (mw >> 16) & 0xFF, (mw >> 24) & 0xFF))
+        encoded_consts = encode_custom64(masked_bytes, tbl_alpha)
+
+        def _masked_ascii_js(s: str) -> str:
+            mk = rng.randint(0x15, 0xEA)
+            args_js = ",".join(f"{hex(ord(ch) ^ mk)}^{hex(mk)}" for ch in s)
+            return f"{self.fcc_fn}({args_js})"
+
+        p_enc = n.next_name("e")
+        p_alp = n.next_name("a")
+        v_rv = n.next_name("r")
+        v_i = n.next_name("i")
+        v_bf = n.next_name("b")
+        v_bt = n.next_name("w")
+        v_ln = n.next_name("l")
+        v_o = n.next_name("o")
+        v_p = n.next_name("p")
+
+        b64_js = (
+            f"const {self.b64_dec_fn}=({p_enc},{p_alp})=>{{"
+            f"const {v_rv}=new {self.u8_ctor}(128);"
+            f"for(let {v_i}=0;{v_i}<64;{v_i}++){v_rv}[{p_alp}.charCodeAt({v_i})]={v_i};"
+            f"const {v_ln}=(({p_enc}.length*6)>>>3),{v_o}=new {self.u8_ctor}({v_ln});"
+            f"let {v_bf}=0,{v_bt}=0,{v_p}=0;"
+            f"for(let {v_i}=0;{v_i}<{p_enc}.length;{v_i}++){{"
+            f"{v_bf}=({v_bf}<<6)|{v_rv}[{p_enc}.charCodeAt({v_i})];{v_bt}+=6;"
+            f"if({v_bt}>=8){{{v_bt}-=8;{v_o}[{v_p}++]=({v_bf}>>>{v_bt})&255;}}}}"
+            f"return {v_o};}};"
+        )
+
+        v_cb = n.next_name("cb")
+        v_cs = n.next_name("cs")
+        v_cw = n.next_name("cw")
+        const_unpack_js = (
+            f"const {sha_iv_var}=new {self.u32_ctor}(8),{sha_k_var}=new {self.u32_ctor}(64),{cc_sig_var}=new {self.u32_ctor}(4);"
+            f"{{const {v_cb}={self.b64_dec_fn}(\"{encoded_consts}\",\"{tbl_alpha}\");"
+            f"let {v_cs}={split_const_js(rng, tbl_seed)};"
+            f"for(let {v_i}=0;{v_i}<76;{v_i}++){{"
+            f"{v_cs}=({self.imul_fn}({v_cs},{split_const_js(rng, tbl_mult)})+1)>>>0;"
+            f"const {v_p}={v_i}<<2,"
+            f"{v_cw}=(({v_cb}[{v_p}]|({v_cb}[{v_p}+1]<<8)|({v_cb}[{v_p}+2]<<16)|({v_cb}[{v_p}+3]<<24))^{v_cs})>>>0;"
+            f"if({v_i}<8){sha_iv_var}[{v_i}]={v_cw};"
+            f"else if({v_i}<72){sha_k_var}[{v_i}-8]={v_cw};"
+            f"else {cc_sig_var}[{v_i}-72]={v_cw};}}"
+            f"{v_cb}.fill(0);}}"
+        )
+
+        p_s = n.next_name("s")
+        v_ba = n.next_name("ba")
+        v_c1 = n.next_name("c1")
+        v_c2 = n.next_name("c2")
+        v_cp = n.next_name("cp")
+        utf8_js = (
+            f"const {self.utf8_enc_fn}={p_s}=>{{"
+            f"const {v_ba}=[];let {v_p}=0;"
+            f"for(let {v_i}=0;{v_i}<{p_s}.length;{v_i}++){{"
+            f"const {v_c1}={p_s}.charCodeAt({v_i});"
+            f"if({v_c1}<128){v_ba}[{v_p}++]={v_c1};"
+            f"else if({v_c1}<2048){{{v_ba}[{v_p}++]=192|({v_c1}>>>6);{v_ba}[{v_p}++]=128|({v_c1}&63);}}"
+            f"else if({v_c1}>=55296&&{v_c1}<=56319&&{v_i}+1<{p_s}.length&&({p_s}.charCodeAt({v_i}+1)&64512)===56320){{"
+            f"const {v_c2}={p_s}.charCodeAt(++{v_i}),{v_cp}=65536+((({v_c1}&1023)<<10)|({v_c2}&1023));"
+            f"{v_ba}[{v_p}++]=240|({v_cp}>>>18);{v_ba}[{v_p}++]=128|(({v_cp}>>>12)&63);"
+            f"{v_ba}[{v_p}++]=128|(({v_cp}>>>6)&63);{v_ba}[{v_p}++]=128|({v_cp}&63);}}"
+            f"else{{{v_ba}[{v_p}++]=224|({v_c1}>>>12);{v_ba}[{v_p}++]=128|(({v_c1}>>>6)&63);{v_ba}[{v_p}++]=128|({v_c1}&63);}}}}"
+            f"return new {self.u8_ctor}({v_ba});}};"
+        )
+
+        p_m = n.next_name("m")
+        v_ml = n.next_name("ml")
+        v_tl = n.next_name("tl")
+        v_pd = n.next_name("pd")
+        v_w = n.next_name("ww")
+        v_h = n.next_name("hh")
+        v_bh = n.next_name("bh")
+        v_bl = n.next_name("bl")
+        v_of = n.next_name("of")
+        v_x = n.next_name("xx")
+        v_y = n.next_name("yy")
+        v_s0 = n.next_name("s0")
+        v_s1 = n.next_name("s1")
+        va = n.next_name("a")
+        vb = n.next_name("b")
+        vc = n.next_name("c")
+        vd = n.next_name("d")
+        ve = n.next_name("e")
+        vf = n.next_name("f")
+        vg = n.next_name("g")
+        vq = n.next_name("q")
+        vt1 = n.next_name("t1")
+        vt2 = n.next_name("t2")
+        sha_js = (
+            f"const {self.sha256_fn}={p_m}=>{{"
+            f"const {v_ml}={p_m}.length,{v_tl}=({v_ml}+72)&~63,{v_pd}=new {self.u8_ctor}({v_tl}),"
+            f"{v_w}=new {self.u32_ctor}(64),{v_h}=new {self.u32_ctor}({sha_iv_var});"
+            f"{v_pd}.set({p_m});{v_pd}[{v_ml}]=128;"
+            f"const {v_bh}=({v_ml}>>>29)>>>0,{v_bl}=({v_ml}<<3)>>>0;"
+            f"{v_pd}[{v_tl}-8]=({v_bh}>>>24)&255;{v_pd}[{v_tl}-7]=({v_bh}>>>16)&255;{v_pd}[{v_tl}-6]=({v_bh}>>>8)&255;{v_pd}[{v_tl}-5]={v_bh}&255;"
+            f"{v_pd}[{v_tl}-4]=({v_bl}>>>24)&255;{v_pd}[{v_tl}-3]=({v_bl}>>>16)&255;{v_pd}[{v_tl}-2]=({v_bl}>>>8)&255;{v_pd}[{v_tl}-1]={v_bl}&255;"
+            f"for(let {v_of}=0;{v_of}<{v_tl};{v_of}+=64){{"
+            f"for(let {v_i}=0;{v_i}<16;{v_i}++){{const {v_p}={v_of}+({v_i}<<2);"
+            f"{v_w}[{v_i}]=(({v_pd}[{v_p}]<<24)|({v_pd}[{v_p}+1]<<16)|({v_pd}[{v_p}+2]<<8)|{v_pd}[{v_p}+3])>>>0;}}"
+            f"for(let {v_i}=16;{v_i}<64;{v_i}++){{const {v_x}={v_w}[{v_i}-15],{v_y}={v_w}[{v_i}-2],"
+            f"{v_s0}=((({v_x}>>>7)|({v_x}<<25))^((({v_x}>>>18)|({v_x}<<14)))^({v_x}>>>3))>>>0,"
+            f"{v_s1}=((({v_y}>>>17)|({v_y}<<15))^((({v_y}>>>19)|({v_y}<<13)))^({v_y}>>>10))>>>0;"
+            f"{v_w}[{v_i}]=({v_w}[{v_i}-16]+{v_s0}+{v_w}[{v_i}-7]+{v_s1})>>>0;}}"
+            f"let {va}={v_h}[0],{vb}={v_h}[1],{vc}={v_h}[2],{vd}={v_h}[3],{ve}={v_h}[4],{vf}={v_h}[5],{vg}={v_h}[6],{vq}={v_h}[7];"
+            f"for(let {v_i}=0;{v_i}<64;{v_i}++){{"
+            f"const {v_s1}=((({ve}>>>6)|({ve}<<26))^((({ve}>>>11)|({ve}<<21)))^((({ve}>>>25)|({ve}<<7))))>>>0,"
+            f"{vt1}=({vq}+{v_s1}+((({ve}&{vf})^((~{ve})&{vg}))>>>0)+{sha_k_var}[{v_i}]+{v_w}[{v_i}])>>>0,"
+            f"{v_s0}=((({va}>>>2)|({va}<<30))^((({va}>>>13)|({va}<<19)))^((({va}>>>22)|({va}<<10))))>>>0,"
+            f"{vt2}=({v_s0}+((({va}&{vb})^({va}&{vc})^({vb}&{vc}))>>>0))>>>0;"
+            f"{vq}={vg};{vg}={vf};{vf}={ve};{ve}=({vd}+{vt1})>>>0;{vd}={vc};{vc}={vb};{vb}={va};{va}=({vt1}+{vt2})>>>0;}}"
+            f"{v_h}[0]=({v_h}[0]+{va})>>>0;{v_h}[1]=({v_h}[1]+{vb})>>>0;{v_h}[2]=({v_h}[2]+{vc})>>>0;{v_h}[3]=({v_h}[3]+{vd})>>>0;"
+            f"{v_h}[4]=({v_h}[4]+{ve})>>>0;{v_h}[5]=({v_h}[5]+{vf})>>>0;{v_h}[6]=({v_h}[6]+{vg})>>>0;{v_h}[7]=({v_h}[7]+{vq})>>>0;}}"
+            f"const {v_o}=new {self.u8_ctor}(32);"
+            f"for(let {v_i}=0;{v_i}<8;{v_i}++){{const {v_x}={v_h}[{v_i}],{v_p}={v_i}<<2;"
+            f"{v_o}[{v_p}]=({v_x}>>>24)&255;{v_o}[{v_p}+1]=({v_x}>>>16)&255;{v_o}[{v_p}+2]=({v_x}>>>8)&255;{v_o}[{v_p}+3]={v_x}&255;}}"
+            f"{v_pd}.fill(0);{v_w}.fill(0);{v_h}.fill(0);return {v_o};}};"
+        )
+
+        p_k = n.next_name("k")
+        v_kb = n.next_name("kb")
+        v_ip = n.next_name("ip")
+        v_op = n.next_name("op")
+        v_in = n.next_name("in")
+        hmac_js = (
+            f"const {self.hmac_fn}=({p_k},{p_m})=>{{"
+            f"const {v_kb}={p_k}.length>64?{self.sha256_fn}({p_k}):{p_k},"
+            f"{v_ip}=new {self.u8_ctor}(64+{p_m}.length),{v_op}=new {self.u8_ctor}(96);"
+            f"for(let {v_i}=0;{v_i}<64;{v_i}++){{const {v_x}={v_i}<{v_kb}.length?{v_kb}[{v_i}]:0;"
+            f"{v_ip}[{v_i}]={v_x}^54;{v_op}[{v_i}]={v_x}^92;}}"
+            f"{v_ip}.set({p_m},64);const {v_in}={self.sha256_fn}({v_ip});{v_ip}.fill(0);"
+            f"{v_op}.set({v_in},64);{v_in}.fill(0);const {v_o}={self.sha256_fn}({v_op});{v_op}.fill(0);"
+            f"if({v_kb}!=={p_k}){v_kb}.fill(0);return {v_o};}};"
+        )
+
+        p_inf = n.next_name("ifn")
+        v_ib = n.next_name("ib")
+        v_mb = n.next_name("mb")
+        hkdf_js = (
+            f"const {self.hkdf_fn}=({p_k},{p_inf})=>{{"
+            f"const {v_ib}={self.utf8_enc_fn}({p_inf}),{v_mb}=new {self.u8_ctor}({v_ib}.length+1);"
+            f"{v_mb}.set({v_ib});{v_mb}[{v_ib}.length]=1;"
+            f"const {v_o}={self.hmac_fn}({p_k},{v_mb});{v_mb}.fill(0);return {v_o};}};"
+        )
+
+        p_pw = n.next_name("pw")
+        p_sl = n.next_name("sl")
+        p_it = n.next_name("it")
+        v_pb = n.next_name("pb")
+        v_sb = n.next_name("sb")
+        v_u = n.next_name("uu")
+        v_t = n.next_name("tt")
+        v_j = n.next_name("jj")
+        pbkdf2_js = (
+            f"const {self.pbkdf2_fn}=({p_pw},{p_sl},{p_it})=>{{"
+            f"const {v_pb}={self.utf8_enc_fn}({p_pw}),{v_sb}=new {self.u8_ctor}({p_sl}.length+4);"
+            f"{v_sb}.set({p_sl});{v_sb}[{p_sl}.length+3]=1;"
+            f"let {v_u}={self.hmac_fn}({v_pb},{v_sb});{v_sb}.fill(0);"
+            f"const {v_t}=new {self.u8_ctor}({v_u});"
+            f"for(let {v_i}=1;{v_i}<{p_it};{v_i}++){{"
+            f"const {v_in}={self.hmac_fn}({v_pb},{v_u});{v_u}.fill(0);{v_u}={v_in};"
+            f"for(let {v_j}=0;{v_j}<32;{v_j}++){v_t}[{v_j}]^={v_u}[{v_j}];}}"
+            f"{v_u}.fill(0);{v_pb}.fill(0);return {v_t};}};"
+        )
+
+        p_nc = n.next_name("nc")
+        p_ct = n.next_name("ct")
+        p_ic = n.next_name("ic")
+        v_st = n.next_name("st")
+        v_wk = n.next_name("wk")
+        v_qr = n.next_name("qr")
+        v_cr = n.next_name("cr")
+        v_lm = n.next_name("lm")
+        chacha_js = (
+            f"const {self.chacha_fn}=({p_k},{p_nc},{p_ct},{p_ic})=>{{"
+            f"const {v_st}=new {self.u32_ctor}(16),{v_wk}=new {self.u32_ctor}(16),{v_o}=new {self.u8_ctor}({p_ct}.length);"
+            f"{v_st}.set({cc_sig_var},0);"
+            f"for(let {v_i}=0;{v_i}<8;{v_i}++){{const {v_p}={v_i}<<2;"
+            f"{v_st}[4+{v_i}]=({p_k}[{v_p}]|({p_k}[{v_p}+1]<<8)|({p_k}[{v_p}+2]<<16)|({p_k}[{v_p}+3]<<24))>>>0;}}"
+            f"for(let {v_i}=0;{v_i}<3;{v_i}++){{const {v_p}={v_i}<<2;"
+            f"{v_st}[13+{v_i}]=({p_nc}[{v_p}]|({p_nc}[{v_p}+1]<<8)|({p_nc}[{v_p}+2]<<16)|({p_nc}[{v_p}+3]<<24))>>>0;}}"
+            f"const {v_qr}=({va},{vb},{vc},{vd})=>{{"
+            f"{v_wk}[{va}]=({v_wk}[{va}]+{v_wk}[{vb}])>>>0;{v_wk}[{vd}]^={v_wk}[{va}];{v_wk}[{vd}]=((({v_wk}[{vd}]<<16)|({v_wk}[{vd}]>>>16)))>>>0;"
+            f"{v_wk}[{vc}]=({v_wk}[{vc}]+{v_wk}[{vd}])>>>0;{v_wk}[{vb}]^={v_wk}[{vc}];{v_wk}[{vb}]=((({v_wk}[{vb}]<<12)|({v_wk}[{vb}]>>>20)))>>>0;"
+            f"{v_wk}[{va}]=({v_wk}[{va}]+{v_wk}[{vb}])>>>0;{v_wk}[{vd}]^={v_wk}[{va}];{v_wk}[{vd}]=((({v_wk}[{vd}]<<8)|({v_wk}[{vd}]>>>24)))>>>0;"
+            f"{v_wk}[{vc}]=({v_wk}[{vc}]+{v_wk}[{vd}])>>>0;{v_wk}[{vb}]^={v_wk}[{vc}];{v_wk}[{vb}]=((({v_wk}[{vb}]<<7)|({v_wk}[{vb}]>>>25)))>>>0;}};"
+            f"let {v_cr}={p_ic}>>>0;"
+            f"for(let {v_of}=0;{v_of}<{p_ct}.length;{v_of}+=64){{"
+            f"{v_st}[12]={v_cr};{v_cr}=({v_cr}+1)>>>0;{v_wk}.set({v_st});"
+            f"for(let {v_i}=0;{v_i}<10;{v_i}++){{{v_qr}(0,4,8,12);{v_qr}(1,5,9,13);{v_qr}(2,6,10,14);{v_qr}(3,7,11,15);"
+            f"{v_qr}(0,5,10,15);{v_qr}(1,6,11,12);{v_qr}(2,7,8,13);{v_qr}(3,4,9,14);}}"
+            f"for(let {v_i}=0;{v_i}<16;{v_i}++){v_wk}[{v_i}]=({v_wk}[{v_i}]+{v_st}[{v_i}])>>>0;"
+            f"const {v_lm}={p_ct}.length-{v_of}<64?{p_ct}.length-{v_of}:64;"
+            f"for(let {v_i}=0;{v_i}<{v_lm};{v_i}++){v_o}[{v_of}+{v_i}]={p_ct}[{v_of}+{v_i}]^(({v_wk}[{v_i}>>>2]>>>(({v_i}&3)<<3))&255);}}"
+            f"{v_st}.fill(0);{v_wk}.fill(0);return {v_o};}};"
+        )
+
+        p_ek = n.next_name("ek")
+        p_mk = n.next_name("mk")
+        p_dm = n.next_name("dm")
+        p_bl = n.next_name("bl")
+        p_ec = n.next_name("ec")
+        v_tg = n.next_name("tg")
+        v_ad = n.next_name("ad")
+        v_mi = n.next_name("mi")
+        v_at = n.next_name("at")
+        v_df = n.next_name("df")
+        s_edat = _masked_ascii_js("E_DATA")
+        auth_js = (
+            f"const {self.ct_eq16_fn}=({va},{vb})=>{{let {v_df}=0;for(let {v_i}=0;{v_i}<16;{v_i}++){v_df}|={va}[{v_i}]^{vb}[{v_i}];return {v_df}===0;}},"
+            f"{self.auth_dec_fn}=({p_ek},{p_mk},{p_dm},{p_bl},{p_ec})=>{{"
+            f"if(!{p_bl}||{p_bl}.length<28){{{p_ek}.fill(0);{p_mk}.fill(0);{self.fault_fn}({s_edat});}}"
+            f"const {p_nc}={p_bl}.subarray(0,12),{v_tg}={p_bl}.subarray(12,28),{p_ct}={p_bl}.subarray(28),"
+            f"{v_ad}={self.utf8_enc_fn}({p_dm}),{v_mi}=new {self.u8_ctor}({v_ad}.length+16+{p_ct}.length);"
+            f"{v_mi}.set({v_ad},0);const {v_ln}={p_ct}.length;"
+            f"{v_mi}[{v_ad}.length]={v_ln}&255;{v_mi}[{v_ad}.length+1]=({v_ln}>>>8)&255;"
+            f"{v_mi}[{v_ad}.length+2]=({v_ln}>>>16)&255;{v_mi}[{v_ad}.length+3]=({v_ln}>>>24)&255;"
+            f"{v_mi}.set({p_nc},{v_ad}.length+4);{v_mi}.set({p_ct},{v_ad}.length+16);"
+            f"const {v_at}={self.hmac_fn}({p_mk},{v_mi});{v_mi}.fill(0);"
+            f"const {vq}={self.ct_eq16_fn}({v_at},{v_tg});{v_at}.fill(0);"
+            f"if(!{vq}){{{p_ek}.fill(0);{p_mk}.fill(0);{self.fault_fn}({p_ec});}}"
+            f"const {v_o}={self.chacha_fn}({p_ek},{p_nc},{p_ct},1);{p_ek}.fill(0);{p_mk}.fill(0);return {v_o};}};"
+        )
+
+        p_k4 = n.next_name("k4")
+        p_t0 = n.next_name("t0")
+        p_t1 = n.next_name("t1")
+        p_o4 = n.next_name("o4")
+        prf4_js = (
+            f"const {self.prf4_fn}=({p_k4},{p_t0},{p_t1},{p_o4})=>{{"
+            f"const {v_x}={p_t0}>>>0,{v_y}={p_t1}>>>0;"
+            f"let {va}=({p_k4}[0]^{v_x})>>>0,{vb}=({p_k4}[1]^{v_y})>>>0,{vc}=({p_k4}[2]+{v_x})>>>0,{vd}=({p_k4}[3]+{v_y}+1)>>>0;"
+            f"for(let {v_i}=0;{v_i}<6;{v_i}++){{"
+            f"{va}=({va}+{vb}+{v_i})>>>0;{vd}^={va};{vd}=((({vd}<<16)|({vd}>>>16)))>>>0;"
+            f"{vc}=({vc}+{vd})>>>0;{vb}^={vc};{vb}=((({vb}<<12)|({vb}>>>20)))>>>0;"
+            f"{va}=({va}+{vb})>>>0;{vd}^={va};{vd}=((({vd}<<8)|({vd}>>>24)))>>>0;"
+            f"{vc}=({vc}+{vd})>>>0;{vb}^={vc};{vb}=((({vb}<<7)|({vb}>>>25)))>>>0;}}"
+            f"{p_o4}[0]=({va}+{p_k4}[0])>>>0;{p_o4}[1]=({vb}+{p_k4}[1])>>>0;"
+            f"{p_o4}[2]=({vc}+{p_k4}[2])>>>0;{p_o4}[3]=({vd}+{p_k4}[3])>>>0;}};"
+        )
+
+        sig_basis = rng.rand_u32() | 1
+        sig_mult = random_odd_u32(rng)
+        expected_sig = sig_basis & 0xFFFFFFFF
+        for s_idx in range(11):
+            expected_sig = imul32(expected_sig ^ (s_idx + 29), sig_mult)
+        self.expected_struct_sig = expected_sig
+
+        s_proto = _masked_ascii_js("prototype")
+        s_nat = _masked_ascii_js("native")
+        s_imul = _masked_ascii_js("imul")
+        s_fcc = _masked_ascii_js("fromCharCode")
+        s_odp = _masked_ascii_js("defineProperty")
+        s_tos = _masked_ascii_js("toString")
+        s_cal = _masked_ascii_js("call")
+        s_proc = _masked_ascii_js("process")
+        s_ver = _masked_ascii_js("versions")
+        s_node = _masked_ascii_js("node")
+        s_deno = _masked_ascii_js("Deno")
+        s_bun = _masked_ascii_js("Bun")
+        s_buf = _masked_ascii_js("Buffer")
+
+        s_undef = _masked_ascii_js("undefined")
+        s_obj = _masked_ascii_js("object")
+        s_fnc = _masked_ascii_js("function")
+        s_eenv = _masked_ascii_js("E_ENV")
+        env_checks: List[str] = [
+            f"typeof globalThis[{s_proc}]?.[{s_ver}]?.[{s_node}]!=={s_undef}",
+            f"typeof globalThis[{s_deno}]!=={s_undef}",
+            f"typeof globalThis[{s_bun}]!=={s_undef}",
+            f"typeof globalThis[{s_buf}]!=={s_undef}",
+        ]
+        has_mc_srv = any(src == "@minecraft/server" for _, src in mc_namespaces)
+        w_key_js = _masked_ascii_js("world") if has_mc_srv else ""
+        sy_key_js = _masked_ascii_js("system") if has_mc_srv else ""
+        for ns_id, ns_src in mc_namespaces:
+            gp1 = _masked_ascii_js(n.next_name("gp"))
+            gp2 = _masked_ascii_js(n.next_name("gq"))
+            env_checks.append(
+                f"({ns_id}==null||(typeof {ns_id}!=={s_obj}&&typeof {ns_id}!=={s_fnc})||"
+                f"{ns_id}[{gp1}]!==void 0||{ns_id}[{gp2}]!==void 0)"
+            )
+            if ns_src == "@minecraft/server":
+                gw1 = _masked_ascii_js(n.next_name("gw"))
+                gs1 = _masked_ascii_js(n.next_name("gs"))
+                env_checks.append(
+                    f"(({ns_id}[{w_key_js}]!=null&&{ns_id}[{w_key_js}][{gw1}]!==void 0)||"
+                    f"({ns_id}[{sy_key_js}]!=null&&{ns_id}[{sy_key_js}][{gs1}]!==void 0))"
+                )
+
+        v_pt = n.next_name("pt")
+        v_nt = n.next_name("nt")
+        v_arw = n.next_name("aw")
+        v_d1 = n.next_name("d1")
+        v_d2 = n.next_name("d2")
+        v_d3 = n.next_name("d3")
+        v_d4 = n.next_name("d4")
+        v_d5 = n.next_name("d5")
+        v_ck = n.next_name("ck")
+
+        integrity_and_env_js = (
+            f"let {self.struct_sig_var}={split_const_js(rng, sig_basis)},{self.qjs_mode_var}=0;"
+            f"{{const {v_pt}={s_proto},{v_nt}={s_nat};"
+            f"if({'||'.join(env_checks)}){self.fault_fn}({s_eenv});"
+            f"const {v_d1}={self.gopd_fn}(Math,{s_imul}),{v_d2}={self.gopd_fn}(String,{s_fcc}),"
+            f"{v_d3}={self.gopd_fn}(Object,{s_odp}),{v_d4}={self.gopd_fn}(Function.prototype,{s_tos}),"
+            f"{v_d5}={self.gopd_fn}(Function.prototype,{s_cal}),"
+            f"{v_arw}={self.ts_call_fn}(()=>0);"
+            f"{self.qjs_mode_var}=(({v_arw}.indexOf({v_nt})>=0)&(({v_arw}.length>>>8)===0));"
+            f"const {v_ck}=["
+            f"{self.fcc_fn}.length^1,{self.imul_fn}.length^2,{self.defp_fn}.length^3,{self.raw_fts_ref}.length^0,Function.prototype.call.length^1,"
+            f"({v_pt} in {self.fcc_fn})|(({v_pt} in {self.imul_fn})<<1)|(({v_pt} in {self.defp_fn})<<2)|(({v_pt} in Function.prototype.call)<<3),"
+            f"((!{v_d1}||!!{v_d1}.enumerable|{v_d1}.value!=={self.imul_fn})&1),"
+            f"((!{v_d2}||!!{v_d2}.enumerable|{v_d2}.value!=={self.fcc_fn})&1),"
+            f"((!{v_d3}||!!{v_d3}.enumerable|{v_d3}.value!=={self.defp_fn})&1),"
+            f"((!{v_d4}||!!{v_d4}.enumerable|{v_d4}.value!=={self.raw_fts_ref})&1),"
+            f"((!{v_d5}||!!{v_d5}.enumerable)||({self.ts_call_fn}({self.fcc_fn}).indexOf({v_nt})<0)|"
+            f"({self.ts_call_fn}({self.imul_fn}).indexOf({v_nt})<0)|({self.ts_call_fn}({self.defp_fn}).indexOf({v_nt})<0)|"
+            f"({self.ts_call_fn}({self.raw_fts_ref}).indexOf({v_nt})<0))&1];"
+            f"for(let {v_i}=0;{v_i}<{v_ck}.length;{v_i}++)"
+            f"{self.struct_sig_var}={self.imul_fn}({self.struct_sig_var}^(({v_ck}[{v_i}]+{v_i}+29)>>>0),{split_const_js(rng, sig_mult)})>>>0;}}"
+        )
+
+        p_cd = n.next_name("cd")
+        p_er = n.next_name("er")
+        v_fe = n.next_name("fe")
+        v_wi = n.next_name("wi")
+        mk_co = rng.randint(0x19, 0xE5)
+        co_open_args = ",".join(f"{hex(ord(c) ^ mk_co)}^{hex(mk_co)}" for c in "[CO:")
+        co_close_arg = f"{hex(ord(']') ^ mk_co)}^{hex(mk_co)}"
+        s_fn_str = ",".join(f"{hex(ord(c) ^ mk_co)}^{hex(mk_co)}" for c in "function")
+        s_ob_str = ",".join(f"{hex(ord(c) ^ mk_co)}^{hex(mk_co)}" for c in "object")
+        capture_and_fault_js = (
+            f"let {self.sync_depth_var}=0;"
+            f"const {self.u8_ctor}=Uint8Array,{self.u16_ctor}=Uint16Array,{self.u32_ctor}=Uint32Array,{self.i32_ctor}=Int32Array,"
+            f"{self.ab_ctor}=ArrayBuffer,{self.dv_ctor}=DataView,{self.arr_ctor}=Array,{self.err_ctor}=Error,"
+            f"{self.wset_ctor}=WeakSet,{self.wmap_ctor}=WeakMap,{self.set_ctor}=Set,{self.sym_ctor}=Symbol,"
+            f"{self.imul_fn}=Math.imul,{self.fcc_fn}=String.fromCharCode,"
+            f"{self.bi_ctor}=typeof BigInt==={self.fcc_fn}({s_fn_str})?BigInt:void 0,"
+            f"{self.defp_fn}=Object.defineProperty,{self.asgn_fn}=Object.assign,"
+            f"{self.keys_fn}=Object.keys,{self.gopd_fn}=Object.getOwnPropertyDescriptor,"
+            f"{self.raw_fts_ref}=Function.prototype.toString,"
+            f"{self.ts_call_fn}=Function.prototype.call.bind({self.raw_fts_ref}),"
+            f"{self.wm_get_fn}=Function.prototype.call.bind({self.wmap_ctor}.prototype.get),"
+            f"{self.wm_set_fn}=Function.prototype.call.bind({self.wmap_ctor}.prototype.set),"
+            f"{self.wipe_hooks_var}=[],"
+            f"{self.wipe_all_fn}=()=>{{for(let {v_wi}=0;{v_wi}<{self.wipe_hooks_var}.length;{v_wi}++){self.wipe_hooks_var}[{v_wi}]();}},"
+            f"{self.fatal_set}=new {self.wset_ctor}(),"
+            f"{self.fault_fn}={p_cd}=>{{const {v_fe}=new {self.err_ctor}({self.fcc_fn}({co_open_args})+{p_cd}+{self.fcc_fn}({co_close_arg}));{self.fatal_set}.add({v_fe});throw {v_fe};}},"
+            f"{self.is_fatal_fn}={p_er}=>(typeof {p_er}==={self.fcc_fn}({s_ob_str})&&{p_er}!==null&&{self.fatal_set}.has({p_er}));"
+        )
+
+        return (
+            capture_and_fault_js
+            + b64_js
+            + const_unpack_js
+            + utf8_js
+            + sha_js
+            + hmac_js
+            + hkdf_js
+            + pbkdf2_js
+            + chacha_js
+            + auth_js
+            + prf4_js
+            + integrity_and_env_js
+        )
+

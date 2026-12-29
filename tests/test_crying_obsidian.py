@@ -1501,6 +1501,263 @@ class CryingObsidianCoreTests(unittest.TestCase):
                     rc_det_i = cli_mod.main(["--interactive"])
             self.assertEqual(rc_det_i, 0)
 
+    def test_anti_cocracker_redteam_defenses_in_v8(self) -> None:
+        import re
+        from crying_obsidian import ast_nodes as ast_mod
+        from crying_obsidian.codegen import generate_js
+
+        redteam_src = """
+        import { world, system } from "@minecraft/server";
+        import { ActionFormData } from "@minecraft/server-ui";
+
+        function makeHiddenCodec(mult) {
+            const secretHeader = "PBP_SKIN_V4_HEADER";
+            return (arr) => {
+                let acc = 0;
+                for (const b of arr) {
+                    acc = (acc + (b ^ 0x5A) * mult) | 0;
+                }
+                const { tag, ...rest } = { tag: secretHeader, sum: acc, ok: true };
+                return `${tag}:${rest.sum}:${world.id}:${typeof ActionFormData}`;
+            };
+        }
+
+        export function runProtectedCodec(gate, bytes) {
+            if (gate !== "AUTHORIZED_CALL") return "DENIED";
+            const decode = makeHiddenCodec(3);
+            return decode(bytes);
+        }
+        """
+        obf_js, st = obfuscate_source(redteam_src, level=5, seed="anti_cocracker_v4_seed", filename="main.js")
+        self.assertEqual(verify_obfuscated_output(obf_js, st), [])
+        self.assertNotIn("PBP_SKIN_V4_HEADER", obf_js)
+
+        cocracker_case_re = re.compile(
+            r"\b(case\s+((?:0[xX][0-9a-fA-F]+)|(?:0[bB][01]+)|(?:0[oO][01-7]+)|(?:\d+)|(?:'[^']*')|(?:\"[^\"]*\"))\s*:)"
+        )
+        self.assertEqual(
+            cocracker_case_re.findall(obf_js),
+            [],
+            "Literal switch case labels must be eliminated so regex triage extractors match 0 cases!",
+        )
+
+        prog = parse_js(obf_js)
+        vm_fn_names: List[str] = []
+        for stmt in prog.body:
+            if isinstance(stmt, ast_mod.FunctionDeclaration) and stmt.id is not None:
+                sws = [n for n in ast_mod.walk_ast(stmt) if isinstance(n, ast_mod.SwitchStatement) and len(n.cases) >= 100]
+                if sws:
+                    vm_fn_names.append(stmt.id.name)
+                    sw_src = generate_js(sws[0])
+                    for leaked_intrinsic in (
+                        "Object.defineProperty",
+                        "Object.assign",
+                        "Object.keys",
+                        "Symbol.iterator",
+                        "new Set",
+                        ".next()",
+                        ".done",
+                        "typeof ",
+                        "instanceof",
+                        "delete ",
+                    ):
+                        self.assertNotIn(
+                            leaked_intrinsic,
+                            sw_src,
+                            f"VM switch handlers leaked uncloaked intrinsic/operator fingerprint {leaked_intrinsic!r}!",
+                        )
+        self.assertGreaterEqual(len(vm_fn_names), 2)
+
+        outer_fn_exprs = [
+            n for stmt in prog.body
+            if not isinstance(stmt, ast_mod.FunctionDeclaration)
+            for n in ast_mod.walk_ast(stmt)
+            if isinstance(n, ast_mod.FunctionExpression)
+        ]
+        self.assertEqual(
+            outer_fn_exprs,
+            [],
+            f"Expected 0 outer JS wrapper FunctionExpressions (OP_PEER_CLOSURE must hide all cross-VM calls), found {len(outer_fn_exprs)}!",
+        )
+
+        with tempfile.TemporaryDirectory() as bundle_tmp:
+            btmp = Path(bundle_tmp)
+            (btmp / "codec_dep.js").write_text(
+                'export function depXor(v) { return (v ^ 0x33) + 7; }\n',
+                encoding="utf-8",
+            )
+            entry_js = btmp / "entry_standalone.js"
+            orig_entry_txt = (
+                'import { world } from "@minecraft/server";\n'
+                'import { depXor } from "./codec_dep.js";\n'
+                'export function runEntry(x) { return `${world.id}:${depXor(x)}`; }\n'
+            )
+            entry_js.write_text(orig_entry_txt, encoding="utf-8")
+            out_standalone, seed_st, st_list = process_target(entry_js, level=5, seed="auto_js_bundle_seed", verify=True)
+            self.assertEqual(st_list[0].bundled_modules, 2, "Standalone .js at L5 must auto-bundle relative disk imports!")
+            out_st_txt = out_standalone.read_text(encoding="utf-8")
+            self.assertNotIn("codec_dep.js", out_st_txt)
+            self.assertNotIn("depXor", out_st_txt)
+            restored_st, _ = decrypt_target(out_standalone, secret_key=seed_st)
+            self.assertEqual(restored_st.read_text(encoding="utf-8"), orig_entry_txt)
+
+        if not EDGE_PATH.exists():
+            return
+
+        sw_idx = obf_js.find("switch(")
+        self.assertNotEqual(sw_idx, -1)
+        single_line_hooked = obf_js[:sw_idx] + "globalThis.__tr=(globalThis.__tr||0)+1;" + obf_js[sw_idx:]
+        self.assertNotIn("\n", single_line_hooked)
+        self.assertNotIn("\r", single_line_hooked)
+
+        probe_export_js = obf_js + f"export const __vmProbe={vm_fn_names[0]};"
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "clean.js").write_text(obf_js, encoding="utf-8")
+            (tmp / "single_line_hook.js").write_text(single_line_hooked, encoding="utf-8")
+            (tmp / "probe_vm.js").write_text(probe_export_js, encoding="utf-8")
+
+            clean_srv = 'export const world = { id: "BedrockWorld" }; export const system = {};'
+            clean_ui = "export class ActionFormData {}"
+            proxy_srv = """
+            function makeAutoProxy() {
+                const fn = function() { return makeAutoProxy(); };
+                return new Proxy(fn, {
+                    get(t, k) {
+                        if (k === Symbol.toPrimitive) return () => "BedrockWorld";
+                        if (k === "id") return "BedrockWorld";
+                        return makeAutoProxy();
+                    },
+                    apply() { return makeAutoProxy(); },
+                    construct() { return makeAutoProxy(); }
+                });
+            }
+            export const world = makeAutoProxy();
+            export const system = makeAutoProxy();
+            """
+            b_clean_srv = base64.b64encode(clean_srv.encode()).decode()
+            b_clean_ui = base64.b64encode(clean_ui.encode()).decode()
+            b_proxy_srv = base64.b64encode(proxy_srv.encode()).decode()
+
+            imap_clean = json.dumps({
+                "imports": {
+                    "@minecraft/server": f"data:text/javascript;base64,{b_clean_srv}",
+                    "@minecraft/server-ui": f"data:text/javascript;base64,{b_clean_ui}",
+                }
+            })
+            imap_proxy = json.dumps({
+                "imports": {
+                    "@minecraft/server": f"data:text/javascript;base64,{b_proxy_srv}",
+                    "@minecraft/server-ui": f"data:text/javascript;base64,{b_clean_ui}",
+                }
+            })
+
+            (tmp / "rt_clean_and_hooks.html").write_text(
+                f"""<!doctype html><html><head><meta charset="utf-8">
+                <script type="importmap">{imap_clean}</script></head><body>
+                <script type="module">
+                const res = {{}};
+                try {{
+                    const m = await import("./clean.js");
+                    res.clean = m.runProtectedCodec("AUTHORIZED_CALL", [0x5B, 0x58]);
+                }} catch (e) {{
+                    res.clean = "ERR:" + String(e);
+                }}
+                try {{
+                    const mh = await import("./single_line_hook.js");
+                    res.singleLineHook = String(mh.runProtectedCodec("AUTHORIZED_CALL", [0x5B, 0x58]));
+                }} catch (e) {{
+                    res.singleLineHook = "POISONED:" + String(e);
+                }}
+                try {{
+                    const mp = await import("./probe_vm.js");
+                    let leakedSecret = false;
+                    for (let fid = 0; fid < 32; fid++) {{
+                        try {{
+                            const out = String(mp.__vmProbe(fid, void 0, [[0x5B, 0x58]], null));
+                            if (out.includes("PBP_SKIN_V4_HEADER")) leakedSecret = true;
+                        }} catch {{}}
+                    }}
+                    res.directProbeLeaked = leakedSecret;
+                }} catch (e) {{
+                    res.directProbeLeaked = false;
+                }}
+                try {{
+                    globalThis.process = {{ versions: {{ node: "22.11.0" }} }};
+                    const mn = await import("./clean.js?node_sim=1");
+                    res.nodeSim = String(mn.runProtectedCodec("AUTHORIZED_CALL", [0x5B, 0x58]));
+                }} catch (e) {{
+                    res.nodeSim = "POISONED:" + String(e);
+                }} finally {{
+                    delete globalThis.process;
+                }}
+                try {{
+                    const _origTs = Function.prototype.toString;
+                    Function.prototype.toString = function() {{
+                        const s = _origTs.call(this);
+                        return s.length > 400 ? "function () {{\\n    [native code]\\n}}" : s;
+                    }};
+                    const ms = await import("./single_line_hook.js?spoof_ts=1");
+                    res.selectiveSpoof = String(ms.runProtectedCodec("AUTHORIZED_CALL", [0x5B, 0x58]));
+                }} catch (e) {{
+                    res.selectiveSpoof = "POISONED:" + String(e);
+                }}
+                document.body.textContent = "RT_OUT:" + JSON.stringify(res);
+                </script></body></html>""",
+                encoding="utf-8",
+            )
+
+            (tmp / "rt_proxy_mock.html").write_text(
+                f"""<!doctype html><html><head><meta charset="utf-8">
+                <script type="importmap">{imap_proxy}</script></head><body>
+                <script type="module">
+                let out;
+                try {{
+                    const m = await import("./clean.js?proxy=1");
+                    out = String(m.runProtectedCodec("AUTHORIZED_CALL", [0x5B, 0x58]));
+                }} catch (e) {{
+                    out = "POISONED:" + String(e);
+                }}
+                document.body.textContent = "PX_OUT:" + out;
+                </script></body></html>""",
+                encoding="utf-8",
+            )
+
+            rt_raw = _run_html_in_v8(tmp, "rt_clean_and_hooks.html")
+            self.assertTrue(rt_raw.startswith("RT_OUT:"), rt_raw)
+            rt_data = json.loads(rt_raw[len("RT_OUT:"):])
+
+            expected_valid = "PBP_SKIN_V4_HEADER:9:BedrockWorld:function"
+            self.assertEqual(rt_data["clean"], expected_valid)
+            self.assertNotEqual(
+                rt_data["singleLineHook"],
+                expected_valid,
+                "Single-line surgical hook injection (no newlines) MUST silently poison VM execution!",
+            )
+            self.assertFalse(
+                rt_data["directProbeLeaked"],
+                "Direct 0..N function-table probing without encrypted OP_CLOSURE capability tokens must never unlock inner functions!",
+            )
+            self.assertNotEqual(
+                rt_data["nodeSim"],
+                expected_valid,
+                "Node.js harness simulation (process.versions.node) MUST silently poison VM execution!",
+            )
+            self.assertNotEqual(
+                rt_data["selectiveSpoof"],
+                expected_valid,
+                "Selective Function.prototype.toString spoofing MUST silently poison VM execution!",
+            )
+
+            px_raw = _run_html_in_v8(tmp, "rt_proxy_mock.html")
+            self.assertTrue(px_raw.startswith("PX_OUT:"), px_raw)
+            self.assertNotEqual(
+                px_raw[len("PX_OUT:"):],
+                expected_valid,
+                "Auto-vivifying ES6 Proxy mock on @minecraft/server MUST silently poison VM execution!",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

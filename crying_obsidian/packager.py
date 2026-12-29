@@ -27,6 +27,7 @@ from .vault import (
     EMBEDDED_VAULT_ENTRY,
     VaultDecryptionError,
     find_local_vault,
+    is_vault_blob,
     save_local_vault,
     seal_vault_blob,
     unseal_vault_blob,
@@ -321,7 +322,8 @@ def process_target(
     stats_list: List[ObfuscationStats] = []
 
     if ext == ".js":
-        if bundle is True:
+        bundle_js_enabled = (level >= 4) if bundle is None else bundle
+        if bundle_js_enabled:
             src_text, mod_count, orig_bytes = _bundle_disk_entry_if_possible(cleaned_in)
         else:
             src_text = original_raw_bytes.decode("utf-8-sig")
@@ -410,7 +412,7 @@ def decrypt_target(
     raw_bytes = cleaned_in.read_bytes()
     vault_blob: Optional[bytes] = None
 
-    if cleaned_in.suffix.lower() == ".covault" or raw_bytes.startswith(b"COVAULT3"):
+    if cleaned_in.suffix.lower() == ".covault" or is_vault_blob(raw_bytes):
         vault_blob = raw_bytes
     else:
         if zipfile.is_zipfile(io.BytesIO(raw_bytes)):

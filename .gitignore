@@ -1,4 +1,3 @@
-# Python bytecode & virtual environments
 __pycache__/
 *.py[cod]
 *$py.class
@@ -12,19 +11,18 @@ build/
 dist/
 *.egg-info/
 
-# CryingObsidian recovery vaults & local pack artifacts
 .co_vaults/
 *.covault
 *.mcpack
 *.mcaddon
+*.zip
 *_crying_obsidian_L*.js
+*_crying_obsidian_L*/
 *_decrypted.*
 
-# Local test addon folders
 PixelByPixel_BP/
 PixelByPixel_RP/
 
-# OS & IDE metadata
 .DS_Store
 Thumbs.db
 Desktop.ini

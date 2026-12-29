@@ -27,7 +27,7 @@ from .rng import (
     is_co_tagged_u32,
 )
 from . import ui
-from .vault import EMBEDDED_VAULT_ENTRY, VAULT_MAGIC, find_local_vault
+from .vault import EMBEDDED_VAULT_ENTRY, VAULT_MAGIC, find_local_vault, is_vault_blob
 
 _ARCHIVE_EXTS = {".mcpack", ".mcaddon", ".zip"}
 
@@ -181,16 +181,19 @@ def _collect_bound_identifiers_from_ast(prog: ast.Program) -> Set[str]:
     return found
 
 
-def _node_has_call_to_prop(root: ast.Node, prop_name: str) -> bool:
+def _node_has_call_to_prop_or_alias(root: ast.Node, prop_name: str, aliases: Set[str]) -> bool:
     for n in ast.walk_ast(root):
-        if isinstance(n, ast.CallExpression) and isinstance(n.callee, ast.MemberExpression):
-            if not n.callee.computed and isinstance(n.callee.property, ast.Identifier):
-                if n.callee.property.name == prop_name:
-                    return True
+        if isinstance(n, ast.CallExpression):
+            if isinstance(n.callee, ast.Identifier) and n.callee.name in aliases:
+                return True
+            if isinstance(n.callee, ast.MemberExpression):
+                if not n.callee.computed and isinstance(n.callee.property, ast.Identifier):
+                    if n.callee.property.name == prop_name:
+                        return True
     return False
 
 
-def _is_dual_width_utf16_if(node: ast.Node) -> bool:
+def _is_dual_width_utf16_if(node: ast.Node, fcc_aliases: Optional[Set[str]] = None) -> bool:
     if not isinstance(node, ast.IfStatement) or node.alternate is None:
         return False
     t = node.test
@@ -202,7 +205,11 @@ def _is_dual_width_utf16_if(node: ast.Node) -> bool:
     )
     if not zero_check:
         return False
-    if not (_node_has_call_to_prop(node.consequent, "fromCharCode") and _node_has_call_to_prop(node.alternate, "fromCharCode")):
+    alias_set = fcc_aliases or set()
+    if not (
+        _node_has_call_to_prop_or_alias(node.consequent, "fromCharCode", alias_set)
+        and _node_has_call_to_prop_or_alias(node.alternate, "fromCharCode", alias_set)
+    ):
         return False
     has_shift_8 = any(
         isinstance(sub, ast.BinaryExpression)
@@ -249,6 +256,18 @@ def _analyze_js_source(source: str, filename: str, acc: _JSForensicSummary) -> N
     saw_index_of = False
     arity_xor_hits = 0
 
+    fcc_aliases: Set[str] = set()
+    for node in ast.walk_ast(prog):
+        if (
+            isinstance(node, ast.VariableDeclarator)
+            and isinstance(node.id, ast.Identifier)
+            and isinstance(node.init, ast.MemberExpression)
+            and not node.init.computed
+            and isinstance(node.init.property, ast.Identifier)
+            and node.init.property.name == "fromCharCode"
+        ):
+            fcc_aliases.add(node.id.name)
+
     for stmt in prog.body:
         if isinstance(stmt, ast.ImportDeclaration) and stmt.source.value.startswith("@minecraft/"):
             if len(stmt.specifiers) == 1 and isinstance(stmt.specifiers[0], ast.ImportNamespaceSpecifier):
@@ -267,29 +286,30 @@ def _analyze_js_source(source: str, filename: str, acc: _JSForensicSummary) -> N
                 if vm_cases > acc.max_vm_switch_cases:
                     acc.max_vm_switch_cases = vm_cases
 
-            has_dual_u16 = any(_is_dual_width_utf16_if(sub) for sub in ast.walk_ast(node))
+            has_dual_u16 = any(_is_dual_width_utf16_if(sub, fcc_aliases) for sub in ast.walk_ast(node))
             if has_dual_u16:
                 acc.dual_utf16_decoders += 1
-                has_shl_6 = any(
-                    isinstance(sub, ast.BinaryExpression)
-                    and sub.operator == "<<"
-                    and isinstance(sub.right, ast.NumericLiteral)
-                    and sub.right.value == 6
-                    for sub in ast.walk_ast(node)
-                )
-                has_parseint_16 = any(
-                    isinstance(sub, ast.CallExpression)
-                    and isinstance(sub.callee, ast.Identifier)
-                    and sub.callee.name == "parseInt"
-                    and len(sub.arguments) == 2
-                    and isinstance(sub.arguments[1], ast.NumericLiteral)
-                    and sub.arguments[1].value == 16
-                    for sub in ast.walk_ast(node)
-                )
-                if has_shl_6:
+            has_shl_6 = any(
+                isinstance(sub, ast.BinaryExpression)
+                and sub.operator == "<<"
+                and isinstance(sub.right, ast.NumericLiteral)
+                and sub.right.value == 6
+                for sub in ast.walk_ast(node)
+            )
+            has_parseint_16 = any(
+                isinstance(sub, ast.CallExpression)
+                and isinstance(sub.callee, ast.Identifier)
+                and sub.callee.name == "parseInt"
+                and len(sub.arguments) == 2
+                and isinstance(sub.arguments[1], ast.NumericLiteral)
+                and sub.arguments[1].value == 16
+                for sub in ast.walk_ast(node)
+            )
+            if has_shl_6 and (has_dual_u16 or vm_cases is None):
+                if has_dual_u16:
                     acc.custom64_unpackers += 1
-                if has_parseint_16:
-                    acc.hex_pair_unpackers += 1
+            if has_dual_u16 and has_parseint_16:
+                acc.hex_pair_unpackers += 1
 
             if vm_cases is None and isinstance(node.body, ast.BlockStatement):
                 switches_in_fn = [
@@ -417,7 +437,7 @@ def _scan_zip_forensics(
 
         for info, norm_name in zip(infos, names):
             data = zin.read(info.filename)
-            if norm_name == EMBEDDED_VAULT_ENTRY or data.startswith(VAULT_MAGIC):
+            if norm_name == EMBEDDED_VAULT_ENTRY or is_vault_blob(data):
                 arc_acc.embedded_covault = True
                 continue
 
@@ -503,9 +523,9 @@ def detect_bytes(
 
     ext_low = PurePosixPath(target_label.replace("\\", "/")).suffix.lower()
 
-    if raw_bytes.startswith(VAULT_MAGIC) or ext_low == ".covault":
+    if is_vault_blob(raw_bytes) or ext_low == ".covault":
         target_kind = "Vault (.covault)"
-        arc_acc.direct_covault_file = raw_bytes.startswith(VAULT_MAGIC)
+        arc_acc.direct_covault_file = is_vault_blob(raw_bytes)
     elif zipfile.is_zipfile(io.BytesIO(raw_bytes)):
         target_kind = f"Bedrock Archive ({ext_low or '.zip'})"
         arc_acc.is_archive = True
@@ -598,9 +618,9 @@ def detect_bytes(
     at_matched = js_acc.anti_beautify_circuits >= 1 or js_acc.anti_hook_circuits >= 1
     at_parts: List[str] = []
     if js_acc.anti_beautify_circuits:
-        at_parts.append("cross-VM toString newline/length key-bind")
+        at_parts.append("cross-VM byte-exact toString hash key-bind")
     if js_acc.anti_hook_circuits:
-        at_parts.append("native arity/prototype anti-hook poison")
+        at_parts.append("native arity/prototype + anti-Proxy key poison")
     at_ev = " + ".join(at_parts) if at_parts else "No VM anti-beautify/anti-hook circuit found"
     signals.append(DetectionSignal("ANTI-TAMPER", "Anti-Beautify & Anti-Hook Key Poison", at_matched, 20, at_ev))
 

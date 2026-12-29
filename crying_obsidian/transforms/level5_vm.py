@@ -1,26 +1,33 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+import hashlib
+import struct
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from .. import ast_nodes as ast
+from ..codegen import generate_js
 from ..ciphers import (
-    BytecodeCipher,
+    PACK_KEY_PBKDF2_ITERS,
+    RuntimeCryptoSuite,
     SynthesizedByteCircuit,
     SynthesizedRollingState,
-    build_ident_keybind_js,
-    derive_pack_key_words,
-    emit_pack_key_kdf_js,
+    arx_prf4,
+    arx_prf_stream_xor,
+    build_ident_keybind_entangled_js,
+    derive_pack_key_root256,
+    encode_custom64,
     imul32,
-    random_hull_dobell_lcg,
+    make_shuffled_alphabet,
     random_odd_byte,
     random_odd_u32,
+    seal_authenticated_chacha20_container,
     split_const_js,
     string_to_utf16_payload,
     utf16_payload_to_string,
 )
 from ..parser import parse_js
-from ..rng import BuildRNG, NameGenerator
+from ..rng import BuildRNG, NameGenerator, hkdf_expand_sha256
 from ..scope import Binding, Scope, ScopeAnalysis, collect_pattern_identifiers
 
 
@@ -177,28 +184,41 @@ ALL_OPCODES: Tuple[str, ...] = (
     "OP_UNDEF", "OP_NULL", "OP_TRUE", "OP_FALSE", "OP_THIS",
     "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP",
     "OP_ARRAY_PUSH", "OP_ARRAY_HOLE", "OP_ARRAY_SPREAD",
-    "OP_OBJECT", "OP_DEFINE_PROP", "OP_OBJECT_SPREAD", "OP_GET_PROP", "OP_SET_PROP", "OP_DELETE_PROP",
+    "OP_OBJECT", "OP_DEFINE_PROP", "OP_OBJECT_SPREAD", "OP_GET_PROP", "OP_SET_PROP", "OP_SET_PROP_VOID", "OP_DELETE_PROP",
     "OP_ADD", "OP_SUB", "OP_MUL", "OP_DIV", "OP_MOD", "OP_EXP",
     "OP_BAND", "OP_BOR", "OP_BXOR", "OP_SHL", "OP_SHR", "OP_USHR",
     "OP_EQ", "OP_NEQ", "OP_SEQ", "OP_SNEQ", "OP_LT", "OP_LTE", "OP_GT", "OP_GTE", "OP_IN", "OP_INSTANCEOF",
-    "OP_NEG", "OP_POS", "OP_NOT", "OP_BNOT", "OP_TYPEOF", "OP_VOID",
+    "OP_NEG", "OP_POS", "OP_NOT", "OP_BNOT", "OP_TYPEOF", "OP_VOID", "OP_BIGINT",
     "OP_CALL_ARR", "OP_CALL_METHOD_ARR", "OP_NEW_ARR",
     "OP_GET_ITER", "OP_ITER_REST", "OP_FOR_IN_KEYS",
     "OP_TRY_POP", "OP_THROW", "OP_AWAIT", "OP_RET",
-    "OP_IMM_I8", "OP_IMM_I16", "OP_IMM_I32", "OP_CONST",
+    "OP_IMM_I8", "OP_IMM_I16", "OP_IMM_I32", "OP_IMM_F64",
     "OP_STR", "OP_STR_HOT", "OP_STR_JOIN",
     "OP_LOAD_LOCAL", "OP_STORE_LOCAL",
     "OP_CELL_NEW", "OP_CELL_GET_LOCAL", "OP_CELL_SET_LOCAL", "OP_CELL_REBOX",
     "OP_LOAD_UPVAL", "OP_STORE_UPVAL", "OP_CELL_GET_UPVAL", "OP_CELL_SET_UPVAL",
-    "OP_LOAD_ROOT", "OP_LOAD_EXT", "OP_STORE_EXT",
+    "OP_LOAD_ROOT", "OP_LOAD_STD",
+    "OP_LOAD_HEAP", "OP_STORE_HEAP",
+    "OP_LOAD_PRIV_HEAP", "OP_STORE_PRIV_HEAP",
+    "OP_LOAD_EXT", "OP_STORE_EXT",
     "OP_GET_ARG", "OP_REST_ARGS",
-    "OP_ARRAY", "OP_OBJ_REST", "OP_CALL", "OP_CALL_METHOD", "OP_NEW", "OP_CLOSURE",
+    "OP_ARRAY", "OP_OBJ_REST", "OP_CALL", "OP_CALL_METHOD", "OP_NEW", "OP_CLOSURE", "OP_PEER_CLOSURE",
     "OP_JMP", "OP_JMP_FALSE", "OP_JMP_TRUE", "OP_JMP_NULLISH", "OP_JMP_UNDEF",
+    "OP_LT_JMPF", "OP_SEQ_JMPF",
     "OP_ITER_NEXT", "OP_TRY_PUSH",
     "OP_INC_REG_VOID", "OP_INC_REG_PRE", "OP_INC_REG_POST",
-    "OP_FUSED_SET_REG_IMM", "OP_FUSED_MOV_REG", "OP_FUSED_ADD_REG3",
+    "OP_FUSED_SET_REG_IMM", "OP_FUSED_MOV_REG", "OP_FUSED_ARG_TO_REG", "OP_FUSED_ADD_REG3",
+    "OP_FUSED_GET_REG_IDX", "OP_FUSED_GET_REG_IDX_STORE", "OP_FUSED_SET_REG_IDX_VOID",
+    "OP_FUSED_BIN_RR", "OP_FUSED_BIN_RI", "OP_FUSED_BIN_RR_STORE", "OP_FUSED_BIN_RI_STORE",
+    "OP_TOS_IMM_BIN", "OP_TOS_REG_BIN",
     "OP_FUSED_REG_LT_REG_JMPF", "OP_FUSED_REG_LT_IMM_JMPF",
     "OP_FUSED_GET_REG_PROP", "OP_FUSED_LOAD_ROOT_PROP",
+)
+
+_FUSED_BIN_OPS: Tuple[str, ...] = (
+    "OP_ADD", "OP_SUB", "OP_MUL", "OP_DIV", "OP_MOD",
+    "OP_BAND", "OP_BOR", "OP_BXOR", "OP_SHL", "OP_SHR", "OP_USHR",
+    "OP_SEQ", "OP_SNEQ", "OP_LT", "OP_LTE", "OP_GT", "OP_GTE",
 )
 
 _ALIASED_OPCODES: Tuple[str, ...] = (
@@ -215,26 +235,28 @@ _ZERO_ARG_OPS: Set[str] = {
     "OP_UNDEF", "OP_NULL", "OP_TRUE", "OP_FALSE", "OP_THIS",
     "OP_POP", "OP_DUP", "OP_DUP2", "OP_SWAP",
     "OP_ARRAY_PUSH", "OP_ARRAY_HOLE", "OP_ARRAY_SPREAD",
-    "OP_OBJECT", "OP_DEFINE_PROP", "OP_OBJECT_SPREAD", "OP_GET_PROP", "OP_SET_PROP", "OP_DELETE_PROP",
+    "OP_OBJECT", "OP_DEFINE_PROP", "OP_OBJECT_SPREAD", "OP_GET_PROP", "OP_SET_PROP", "OP_SET_PROP_VOID", "OP_DELETE_PROP",
     "OP_ADD", "OP_SUB", "OP_MUL", "OP_DIV", "OP_MOD", "OP_EXP",
     "OP_BAND", "OP_BOR", "OP_BXOR", "OP_SHL", "OP_SHR", "OP_USHR",
     "OP_EQ", "OP_NEQ", "OP_SEQ", "OP_SNEQ", "OP_LT", "OP_LTE", "OP_GT", "OP_GTE", "OP_IN", "OP_INSTANCEOF",
-    "OP_NEG", "OP_POS", "OP_NOT", "OP_BNOT", "OP_TYPEOF", "OP_VOID",
+    "OP_NEG", "OP_POS", "OP_NOT", "OP_BNOT", "OP_TYPEOF", "OP_VOID", "OP_BIGINT",
     "OP_CALL_ARR", "OP_CALL_METHOD_ARR", "OP_NEW_ARR",
     "OP_GET_ITER", "OP_ITER_REST", "OP_FOR_IN_KEYS",
     "OP_TRY_POP", "OP_THROW", "OP_AWAIT", "OP_RET",
 }
 
 _U16_SINGLE_OPS: Set[str] = {
-    "OP_CONST", "OP_LOAD_LOCAL", "OP_STORE_LOCAL",
+    "OP_LOAD_LOCAL", "OP_STORE_LOCAL",
     "OP_CELL_NEW", "OP_CELL_GET_LOCAL", "OP_CELL_SET_LOCAL", "OP_CELL_REBOX",
-    "OP_LOAD_ROOT", "OP_LOAD_EXT", "OP_STORE_EXT",
+    "OP_LOAD_ROOT", "OP_LOAD_HEAP", "OP_STORE_HEAP",
+    "OP_LOAD_PRIV_HEAP", "OP_STORE_PRIV_HEAP",
+    "OP_LOAD_EXT", "OP_STORE_EXT",
     "OP_GET_ARG", "OP_REST_ARGS",
     "OP_ARRAY", "OP_OBJ_REST", "OP_CALL", "OP_CALL_METHOD", "OP_NEW",
 }
 
 _BRANCH_OPS: Set[str] = {
-    "OP_JMP", "OP_JMP_FALSE", "OP_JMP_TRUE", "OP_JMP_NULLISH", "OP_JMP_UNDEF", "OP_ITER_NEXT",
+    "OP_JMP", "OP_JMP_FALSE", "OP_JMP_TRUE", "OP_JMP_NULLISH", "OP_JMP_UNDEF", "OP_LT_JMPF", "OP_SEQ_JMPF", "OP_ITER_NEXT",
 }
 
 _UNCOND_TERMINATORS: Set[str] = {"OP_JMP", "OP_RET", "OP_THROW"}
@@ -252,6 +274,34 @@ _OPCODE_TO_JS_BIN: Dict[str, str] = {v: k for k, v in _BIN_OP_TO_OPCODE.items()}
 _UNARY_OP_TO_OPCODE: Dict[str, str] = {
     "-": "OP_NEG", "+": "OP_POS", "!": "OP_NOT", "~": "OP_BNOT", "typeof": "OP_TYPEOF", "void": "OP_VOID",
 }
+
+_VM_INTRINSIC_WORDS: Tuple[str, ...] = (
+    "Object",
+    "defineProperty",
+    "assign",
+    "keys",
+    "Symbol",
+    "iterator",
+    "Set",
+    "String",
+    "has",
+    "next",
+    "done",
+    "value",
+    "enumerable",
+    "configurable",
+    "writable",
+)
+
+_VM_STD_GLOBALS: Tuple[str, ...] = (
+    "Object", "Array", "String", "Number", "Boolean", "Math", "Date",
+    "Map", "Set", "WeakMap", "WeakSet", "Promise", "Symbol", "RegExp",
+    "Error", "TypeError", "RangeError", "JSON",
+    "Uint8Array", "Uint16Array", "Uint32Array", "Int32Array", "Float64Array",
+    "ArrayBuffer", "DataView", "parseInt", "parseFloat", "isFinite", "isNaN",
+)
+
+_VM_STD_PRIMS: Tuple[str, ...] = ("__UNDEF", "__NULL", "__TRUE", "__FALSE")
 
 
 @dataclass
@@ -281,25 +331,31 @@ def _ir_item_byte_size(item: IRItem) -> int:
     op = item.op
     if op in _ZERO_ARG_OPS:
         return 1
-    if op in ("OP_IMM_I8", "OP_STR_JOIN"):
+    if op in ("OP_IMM_I8", "OP_STR_JOIN", "OP_LOAD_STD"):
         return 2
     if op in _U16_SINGLE_OPS or op == "OP_IMM_I16":
         return 3
     if op in (
         "OP_LOAD_UPVAL", "OP_STORE_UPVAL", "OP_CELL_GET_UPVAL", "OP_CELL_SET_UPVAL",
-        "OP_CLOSURE", "OP_INC_REG_VOID", "OP_INC_REG_PRE", "OP_INC_REG_POST",
+        "OP_INC_REG_VOID", "OP_INC_REG_PRE", "OP_INC_REG_POST",
+        "OP_TOS_IMM_BIN", "OP_TOS_REG_BIN",
     ):
         return 4
-    if op in ("OP_IMM_I32", "OP_FUSED_SET_REG_IMM", "OP_FUSED_MOV_REG", "OP_TRY_PUSH") or op in _BRANCH_OPS:
+    if op in (
+        "OP_IMM_I32", "OP_FUSED_SET_REG_IMM", "OP_FUSED_MOV_REG", "OP_FUSED_ARG_TO_REG",
+        "OP_FUSED_GET_REG_IDX", "OP_TRY_PUSH",
+    ) or op in _BRANCH_OPS:
         return 5
-    if op == "OP_STR":
+    if op in ("OP_CLOSURE", "OP_FUSED_BIN_RR", "OP_FUSED_BIN_RI"):
         return 6
-    if op == "OP_FUSED_ADD_REG3":
+    if op in ("OP_FUSED_ADD_REG3", "OP_FUSED_GET_REG_IDX_STORE", "OP_FUSED_SET_REG_IDX_VOID"):
         return 7
-    if op in ("OP_STR_HOT", "OP_FUSED_GET_REG_PROP", "OP_FUSED_LOAD_ROOT_PROP"):
+    if op in ("OP_STR", "OP_PEER_CLOSURE", "OP_FUSED_BIN_RR_STORE", "OP_FUSED_BIN_RI_STORE"):
         return 8
-    if op in ("OP_FUSED_REG_LT_REG_JMPF", "OP_FUSED_REG_LT_IMM_JMPF"):
+    if op in ("OP_IMM_F64", "OP_FUSED_REG_LT_REG_JMPF", "OP_FUSED_REG_LT_IMM_JMPF"):
         return 9
+    if op in ("OP_STR_HOT", "OP_FUSED_GET_REG_PROP", "OP_FUSED_LOAD_ROOT_PROP"):
+        return 10
     raise AssertionError(f"Unknown IR opcode byte width: {op}")
 
 
@@ -335,6 +391,7 @@ class _CompiledFunction:
     entry_offset: int
     num_regs: int
     init_rk: int
+    cap_token: int
     is_async: bool
     instruction_count: int
 
@@ -405,6 +462,12 @@ class Level5BytecodeVMCompiler:
         pack_key: Optional[str] = None,
         key_prop: str = "co:pack_key",
         mc_server_ns_ident: Optional[str] = None,
+        mc_namespaces: Optional[Sequence[Tuple[str, str]]] = None,
+        suite: Optional[RuntimeCryptoSuite] = None,
+        part_idx: int = 0,
+        pk_part_key32: Optional[bytes] = None,
+        pk_derive_fn_name: str = "",
+        pk_flush_fn_name: str = "",
     ) -> None:
         self.rng = rng
         self.names = names
@@ -413,6 +476,14 @@ class Level5BytecodeVMCompiler:
         self.pack_key = pack_key if (pack_key is not None and pack_key != "") else None
         self.key_prop = key_prop or "co:pack_key"
         self.mc_server_ns_ident = mc_server_ns_ident
+        self.mc_namespaces: List[Tuple[str, str]] = list(mc_namespaces) if mc_namespaces else (
+            [(mc_server_ns_ident, "@minecraft/server")] if mc_server_ns_ident else []
+        )
+        self.suite: RuntimeCryptoSuite = suite if suite is not None else RuntimeCryptoSuite(rng.fork("fb_suite"), names)
+        self.part_idx: int = part_idx
+        self.pk_part_key32: Optional[bytes] = pk_part_key32
+        self.pk_derive_fn_name: str = pk_derive_fn_name
+        self.pk_flush_fn_name: str = pk_flush_fn_name
 
         byte_pool = list(range(256))
         rng.shuffle(byte_pool)
@@ -440,6 +511,13 @@ class Level5BytecodeVMCompiler:
         self.swap_branch_wire: bool = rng.choice([True, False])
         self.add3_perm: List[int] = [0, 1, 2]
         rng.shuffle(self.add3_perm)
+        self.bin_subop_perm: List[int] = list(range(len(_FUSED_BIN_OPS)))
+        rng.shuffle(self.bin_subop_perm)
+        self.bin_subop_mask: int = rng.randint(0x11, 0xEE)
+        self._op_to_bin_subop: Dict[str, int] = {
+            op_nm: (self.bin_subop_perm[idx] ^ self.bin_subop_mask) & 0xFF
+            for idx, op_nm in enumerate(_FUSED_BIN_OPS)
+        }
 
         self.meta_perm: List[int] = [0, 1, 2, 3]
         rng.shuffle(self.meta_perm)
@@ -448,36 +526,63 @@ class Level5BytecodeVMCompiler:
         self.try_perm: List[int] = [0, 1, 2]
         rng.shuffle(self.try_perm)
 
-        self.meta_pc_mask: int = rng.randint(0x1000, 0x7FFF)
-        self.meta_reg_mask: int = rng.randint(0x0100, 0x3FFF)
-        self.base_master_key: int = rng.rand_u32() | 1
+        self.dom_tag: str = rng.rand_bytes(5).hex()
+        self.vm_master_key: bytes = rng.derive_domain_key(f"vm_master_p{part_idx}", 32)
+        self.bc_enc_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:be".encode("utf-8"), 32)
+        self.bc_mac_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:bm".encode("utf-8"), 32)
+        self.str_enc_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:se".encode("utf-8"), 32)
+        self.str_mac_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:sm".encode("utf-8"), 32)
+        self.meta_enc_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:me".encode("utf-8"), 32)
+        self.meta_mac_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:mm".encode("utf-8"), 32)
+        self.cap_prf_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:cp".encode("utf-8"), 32)
+        self.lstr_prf_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:ls".encode("utf-8"), 32)
+        self.disp_prf_key: bytes = hkdf_expand_sha256(self.vm_master_key, f"{self.dom_tag}:dp".encode("utf-8"), 32)
 
-        self.chk_basis: int = rng.rand_u32() | 1
-        self.chk_mult: int = random_odd_u32(rng)
+        self.cap_key4: Tuple[int, int, int, int] = struct.unpack("<4I", self.cap_prf_key[:16])
+        self.peer_edge_key4: Tuple[int, int, int, int] = struct.unpack("<4I", self.cap_prf_key[16:32])
+        self.wire_cap_pad32: int = struct.unpack("<I", self.disp_prf_key[4:8])[0]
+        self.lstr_key4: Tuple[int, int, int, int] = struct.unpack("<4I", self.lstr_prf_key[:16])
+        self.hot_mask_seed: int = struct.unpack("<I", self.lstr_prf_key[16:20])[0] | 1
+        self.hot_mask_mult: int = struct.unpack("<I", self.lstr_prf_key[20:24])[0] | 1
+
+        self.sg_target16: int = rng.randint(0x1101, 0x7EFE)
+        self.sg_basis16: int = rng.randint(0x1001, 0xFFFF)
+        self.sg_mult16: int = rng.randint(0x1001, 0x7FFF) | 1
+        self.cap_tweak_salt: int = rng.randint(0x1001, 0x7EFE)
+        self.str_nonce_mask16: int = rng.randint(0x1001, 0xFEFE)
+        self.intr_tweak32: int = rng.rand_u32() | 1
+        self.part_domain_u32: int = rng.rand_u32() | 1
+
+        self.disp_mask_byte: int = self.disp_prf_key[0]
+        self.expected_disp_mask: int = ((self.disp_mask_byte ^ (self.sg_target16 & 0xFF)) & 0xFF)
+
+        self.ab_basis: int = rng.rand_u32() | 1
         self.ab_mult: int = random_odd_u32(rng)
-        self.hk_mult: int = random_odd_u32(rng)
+        self.ab_target: int = rng.rand_u32() | 1
 
-        self.str_c1: int = rng.rand_u32() | 1
-        self.str_m1: int = random_odd_u32(rng)
-        self.str_c2: int = rng.rand_u32() | 1
-        self.str_m2: int = random_odd_u32(rng)
-        self.str_lcg_a, self.str_lcg_c = random_hull_dobell_lcg(rng)
-        self.str_stride: int = random_odd_byte(rng)
-        self.str_shift: int = rng.randint(15, 23)
-
-        self.pk_salt: int = rng.rand_u32() | 1
-        self.pk_m1: int = random_odd_u32(rng)
-        self.pk_m2: int = random_odd_u32(rng)
-        if self.pack_key is not None:
-            self.pk_words = derive_pack_key_words(self.pack_key, self.pk_salt, self.pk_m1, self.pk_m2)
-        else:
-            self.pk_words = (0, 0, 0, 0)
+        self.intr_perm: List[int] = list(range(10))
+        rng.shuffle(self.intr_perm)
+        total_std = len(_VM_STD_GLOBALS) + len(_VM_STD_PRIMS)
+        self.std_perm: List[int] = list(range(total_std))
+        rng.shuffle(self.std_perm)
+        self._std_key_to_phys: Dict[str, int] = {}
+        for idx, gname in enumerate(_VM_STD_GLOBALS):
+            self._std_key_to_phys[gname] = self.std_perm[idx]
+        for idx, pname in enumerate(_VM_STD_PRIMS):
+            self._std_key_to_phys[pname] = self.std_perm[len(_VM_STD_GLOBALS) + idx]
+        self.std_slot_mask: int = rng.randint(0x13, 0xEC)
+        self.heap_slot_mask: int = rng.randint(0x0101, 0x7EFE)
+        self.priv_heap_slot_mask: int = rng.randint(0x0101, 0x7EFE)
+        self.peer_slot_mask: int = rng.randint(0x15, 0xEA)
+        self.peer_canon_mask: int = rng.randint(0x0101, 0x7EFE)
+        self.str_ring_mult: int = rng.randint(0x1101, 0x7EFE) | 1
 
         self.bytecode: List[int] = []
         self.str_blob: List[int] = []
+        self._intr_logical_to_dec: List[int] = []
+        self.intr_blob_len: int = self._encode_intrinsic_table()
+        self._str_dedup_map: Dict[str, Tuple[int, int, int]] = {}
         self.hot_str_slot_count: int = 0
-        self.const_nodes: List[ast.Node] = []
-        self._const_dedup: Dict[Tuple[str, object], int] = {}
         self.compiled_fns: List[_CompiledFunction] = []
 
         self.root_exprs: List[ast.Node] = [ast.Identifier("globalThis")]
@@ -485,6 +590,17 @@ class Level5BytecodeVMCompiler:
 
         self.ext_mut_names: List[str] = []
         self._ext_mut_to_id: Dict[str, int] = {}
+        self.shared_heap_var: str = ""
+        self.shared_heap_map: Dict[str, int] = {}
+        self.uses_shared_heap: bool = False
+        self.priv_heap_var: str = ""
+        self.priv_heap_map: Dict[str, int] = {}
+        self.uses_priv_heap: bool = False
+
+        self.peer_memo_var: str = ""
+        self.peer_fn_directory: Dict[str, Tuple[int, int, int]] = {}
+        self.peer_runner_names: List[str] = []
+        self.uses_peer_closure: bool = False
 
         self.vm_exec_sync_name = names.next_name("vms")
         self.vm_exec_async_name = names.next_name("vma")
@@ -492,9 +608,71 @@ class Level5BytecodeVMCompiler:
         self.total_instructions = 0
         self.compiled_fn_count = 0
         self.fallback_fn_count = 0
+        self._rt_vars: Dict[str, Any] = {}
+
+    def _encode_intrinsic_table(self) -> int:
+        all_words = list(_VM_INTRINSIC_WORDS) + list(_VM_STD_GLOBALS)
+        order = list(range(len(all_words)))
+        self.rng.shuffle(order)
+        logical_to_dec = [0] * len(all_words)
+        raw_intr: List[int] = []
+        for dec_pos, logical_idx in enumerate(order):
+            logical_to_dec[logical_idx] = dec_pos
+            w = all_words[logical_idx]
+            raw_intr.append(len(w) & 0xFF)
+            raw_intr.extend(ord(ch) & 0xFF for ch in w)
+        self._intr_logical_to_dec = logical_to_dec
+        enc_intr = arx_prf_stream_xor(self.lstr_prf_key[:16], self.intr_tweak32, raw_intr)
+        assert arx_prf_stream_xor(self.lstr_prf_key[:16], self.intr_tweak32, enc_intr) == raw_intr
+        self.str_blob.extend(enc_intr)
+        return len(raw_intr)
+
+    def _compute_self_guard_hash16(self, fn_exact_src: str) -> int:
+        raw16 = fn_exact_src.encode("utf-16-le", "surrogatepass")
+        ulen = len(raw16) // 2
+        h = (self.sg_basis16 ^ ulen) & 0xFFFF
+        for idx in range(0, len(raw16), 2):
+            cu = raw16[idx] | (raw16[idx + 1] << 8)
+            h = imul32(h ^ cu, self.sg_mult16) & 0xFFFF
+        return h
+
+    def reserve_function_slot(self, is_async: bool) -> Tuple[int, int]:
+        fid = len(self.compiled_fns)
+        cap_tok = self.rng.randint(0x0101, 0xFEFE)
+        if is_async:
+            self.has_async_vm_fn = True
+        self.compiled_fns.append(_CompiledFunction(
+            fn_id=fid,
+            entry_offset=0,
+            num_regs=1,
+            init_rk=cap_tok,
+            cap_token=cap_tok,
+            is_async=is_async,
+            instruction_count=0,
+        ))
+        return fid, cap_tok
+
+    def _encode_wire_cap(self, fn_id: int, cap_token: int) -> int:
+        raw32 = (((cap_token & 0xFFFF) << 16) | (fn_id & 0xFFFF)) & 0xFFFFFFFF
+        return (raw32 ^ self.wire_cap_pad32) & 0xFFFFFFFF
+
+    def _blind_peer_wire_cap(self, canon_id: int, runner_slot: int, target_wire_cap: int) -> int:
+        mask32 = arx_prf4(self.peer_edge_key4, canon_id, runner_slot)[0]
+        return (target_wire_cap ^ mask32) & 0xFFFFFFFF
 
     def _disp_label(self, raw_op: int) -> int:
-        return (imul32(raw_op & 0xFF, self.disp_odd) + self.disp_add) & 0xFF
+        return (imul32(((raw_op & 0xFF) ^ self.expected_disp_mask) & 0xFF, self.disp_odd) + self.disp_add) & 0xFF
+
+    def _format_case_expr(self, lbl: int) -> str:
+        val = int(lbl)
+        m = self.rng.randint(0x11, 0xEE)
+        mode = self.rng.randint(0, 2)
+        if mode == 0:
+            return f"({hex(val ^ m)}^{hex(m)})"
+        if mode == 1:
+            return f"({hex(val + m)}-{hex(m)})"
+        lo = self.rng.randint(1, val) if val > 1 else 0
+        return f"({hex(val - lo)}+{hex(lo)})"
 
     def _walk_and_compile_containers(self, node: ast.Node, in_class_derived: bool = False) -> None:
         if isinstance(node, (ast.FunctionDeclaration, ast.FunctionExpression, ast.ArrowFunctionExpression)):
@@ -534,6 +712,8 @@ class Level5BytecodeVMCompiler:
     def _try_compile_root_function(
         self,
         fn_node: Union[ast.FunctionDeclaration, ast.FunctionExpression, ast.ArrowFunctionExpression],
+        reserved_slot: Optional[Tuple[int, int]] = None,
+        rewrite_outer_stub: bool = True,
     ) -> Optional[int]:
         if not self._is_eligible_function(fn_node, is_root=True):
             self.fallback_fn_count += 1
@@ -541,51 +721,57 @@ class Level5BytecodeVMCompiler:
 
         snap_bc = len(self.bytecode)
         snap_str = len(self.str_blob)
+        snap_sdedup = dict(self._str_dedup_map)
         snap_hot = self.hot_str_slot_count
-        snap_consts = len(self.const_nodes)
-        snap_dedup = dict(self._const_dedup)
-        snap_fns = len(self.compiled_fns)
+        snap_fns = list(self.compiled_fns)
         snap_roots = len(self.root_exprs)
         snap_root_map = dict(self._root_name_to_idx)
         snap_ext = len(self.ext_mut_names)
         snap_ext_map = dict(self._ext_mut_to_id)
+        snap_heap_used = self.uses_shared_heap
+        snap_priv_used = self.uses_priv_heap
+        snap_peer_used = self.uses_peer_closure
         snap_async = self.has_async_vm_fn
         snap_instr = self.total_instructions
 
         try:
-            fn_id = self._compile_function_ast(fn_node, parent_ctx=None)
+            fn_id = self._compile_function_ast(fn_node, parent_ctx=None, reserved_slot=reserved_slot)
         except VMUnsupportedConstruct:
             del self.bytecode[snap_bc:]
             del self.str_blob[snap_str:]
+            self._str_dedup_map = snap_sdedup
             self.hot_str_slot_count = snap_hot
-            del self.const_nodes[snap_consts:]
-            self._const_dedup = snap_dedup
-            del self.compiled_fns[snap_fns:]
+            self.compiled_fns = snap_fns
             del self.root_exprs[snap_roots:]
             self._root_name_to_idx = snap_root_map
             del self.ext_mut_names[snap_ext:]
             self._ext_mut_to_id = snap_ext_map
+            self.uses_shared_heap = snap_heap_used
+            self.uses_priv_heap = snap_priv_used
+            self.uses_peer_closure = snap_peer_used
             self.has_async_vm_fn = snap_async
             self.total_instructions = snap_instr
             self.fallback_fn_count += 1
             return None
 
-        args_name = self.names.next_name("va")
-        runner = self.vm_exec_async_name if fn_node.is_async else self.vm_exec_sync_name
-        call_vm = ast.CallExpression(
-            callee=ast.Identifier(runner),
-            arguments=[
-                ast.NumericLiteral(fn_id, hex(fn_id), True),
-                ast.ThisExpression(),
-                ast.Identifier(args_name),
-                ast.NullLiteral(),
-            ],
-        )
-        fn_node.params = [ast.RestElement(argument=ast.Identifier(args_name))]
-        if isinstance(fn_node, ast.ArrowFunctionExpression):
-            fn_node.body = call_vm
-        else:
-            fn_node.body = ast.BlockStatement(body=[ast.ReturnStatement(argument=call_vm)])
+        if rewrite_outer_stub:
+            args_name = self.names.next_name("va")
+            runner = self.vm_exec_async_name if fn_node.is_async else self.vm_exec_sync_name
+            wire_cap = self._encode_wire_cap(fn_id, self.compiled_fns[fn_id].cap_token)
+            call_vm = ast.CallExpression(
+                callee=ast.Identifier(runner),
+                arguments=[
+                    ast.NumericLiteral(wire_cap, hex(wire_cap), True),
+                    ast.ThisExpression(),
+                    ast.Identifier(args_name),
+                    ast.NullLiteral(),
+                ],
+            )
+            fn_node.params = [ast.RestElement(argument=ast.Identifier(args_name))]
+            if isinstance(fn_node, ast.ArrowFunctionExpression):
+                fn_node.body = call_vm
+            else:
+                fn_node.body = ast.BlockStatement(body=[ast.ReturnStatement(argument=call_vm)])
 
         self.compiled_fn_count += 1
         return fn_id
@@ -604,6 +790,52 @@ class Level5BytecodeVMCompiler:
                 ast.ClassDeclaration, ast.ClassExpression,
             )):
                 return False
+            if isinstance(sub, ast.FunctionNode):
+                if getattr(sub, "is_generator", False):
+                    return False
+                if not getattr(sub, "is_async", False) and _contains_top_level_await(sub.body):
+                    return False
+                if isinstance(sub, ast.FunctionExpression) and sub.id is not None:
+                    b_self = self.analysis.ident_to_binding.get(id(sub.id))
+                    if b_self is not None and b_self.ref_identifiers:
+                        return False
+            if isinstance(sub, ast.ObjectExpression):
+                for prop in sub.properties:
+                    if isinstance(prop, ast.Property):
+                        if prop.kind in ("get", "set"):
+                            return False
+                        if not prop.computed and isinstance(prop.key, ast.Identifier) and prop.key.name == "__proto__" and not prop.shorthand:
+                            return False
+            if isinstance(sub, ast.UnaryExpression) and sub.operator == "delete":
+                if isinstance(sub.argument, ast.Identifier):
+                    return False
+                if isinstance(sub.argument, ast.MemberExpression) and self._is_in_optional_chain(sub.argument):
+                    return False
+            if isinstance(sub, ast.UpdateExpression):
+                if not isinstance(sub.argument, (ast.Identifier, ast.MemberExpression)):
+                    return False
+                if isinstance(sub.argument, ast.Identifier):
+                    b_up = self.analysis.ident_to_binding.get(id(sub.argument))
+                    if b_up is None or b_up.is_const:
+                        return False
+            if isinstance(sub, ast.AssignmentExpression):
+                if sub.operator == "=":
+                    if isinstance(sub.left, ast.Identifier):
+                        b_as = self.analysis.ident_to_binding.get(id(sub.left))
+                        if b_as is None or b_as.is_const:
+                            return False
+                    elif not isinstance(sub.left, ast.MemberExpression):
+                        for pid in collect_pattern_identifiers(sub.left):
+                            b_pat = self.analysis.ident_to_binding.get(id(pid))
+                            if b_pat is None or b_pat.is_const:
+                                return False
+                else:
+                    if isinstance(sub.left, ast.Identifier):
+                        b_ca = self.analysis.ident_to_binding.get(id(sub.left))
+                        if b_ca is None or b_ca.is_const:
+                            return False
+                    elif not isinstance(sub.left, ast.MemberExpression):
+                        return False
             if isinstance(sub, ast.ForInOfStatement) and sub.is_await:
                 return False
             if isinstance(sub, ast.SwitchStatement) and len(sub.cases) >= 45:
@@ -658,16 +890,6 @@ class Level5BytecodeVMCompiler:
             self.ext_mut_names.append(name)
         return eid
 
-    def _add_float_or_bigint_const(self, key_kind: str, key_val: object, node: ast.Node) -> int:
-        k = (key_kind, key_val)
-        existing = self._const_dedup.get(k)
-        if existing is not None:
-            return existing
-        idx = len(self.const_nodes)
-        self._const_dedup[k] = idx
-        self.const_nodes.append(node)
-        return idx
-
     def _emit_int_immediate(self, ctx: _VMFunctionContext, n: int) -> None:
         if -128 <= n <= 127:
             ctx.emit("OP_IMM_I8", n)
@@ -676,8 +898,7 @@ class Level5BytecodeVMCompiler:
         elif -2147483648 <= n <= 2147483647:
             ctx.emit("OP_IMM_I32", n)
         else:
-            cidx = self._add_float_or_bigint_const("flt", float(n), ast.NumericLiteral(n, hex(n) if n >= 0 else str(n), True))
-            ctx.emit("OP_CONST", cidx)
+            ctx.emit("OP_IMM_F64", float(n))
 
     def _emit_vm_string(self, ctx: _VMFunctionContext, text: str, force_split: bool = False) -> None:
         if ctx.is_hot:
@@ -686,7 +907,8 @@ class Level5BytecodeVMCompiler:
             ctx.emit("OP_STR_HOT", hot_slot, text)
             return
 
-        should_split = (len(text) >= 4 and force_split) or (len(text) >= 8 and self.rng.random() < 0.75)
+        in_loop = len(ctx.loops) > 0
+        should_split = (not in_loop) and ((len(text) >= 4 and force_split) or (len(text) >= 8 and self.rng.random() < 0.75))
         if not should_split:
             ctx.emit("OP_STR", text)
             return
@@ -708,6 +930,7 @@ class Level5BytecodeVMCompiler:
         self,
         fn_node: Union[ast.FunctionDeclaration, ast.FunctionExpression, ast.ArrowFunctionExpression],
         parent_ctx: Optional[_VMFunctionContext],
+        reserved_slot: Optional[Tuple[int, int]] = None,
     ) -> int:
         if not self._is_eligible_function(fn_node, is_root=(parent_ctx is None)):
             raise VMUnsupportedConstruct("Inner function unsupported in VM")
@@ -766,19 +989,28 @@ class Level5BytecodeVMCompiler:
         fused_ir = self._fuse_superinstructions(ctx.ir)
         final_ir = self._inject_dead_junk_islands(fused_ir)
 
-        fn_id = len(self.compiled_fns)
+        if reserved_slot is not None:
+            fn_id, cap_token = reserved_slot
+        else:
+            fn_id = len(self.compiled_fns)
+            cap_token = self.rng.randint(0x0101, 0xFEFE)
         entry_offset = len(self.bytecode)
-        fn_bytes, init_rk, instr_count = self._assemble_rolling_function(fn_id, entry_offset, final_ir)
+        fn_bytes, init_rk, instr_count = self._assemble_rolling_function(fn_id, entry_offset, cap_token, final_ir)
 
         self.bytecode.extend(fn_bytes)
-        self.compiled_fns.append(_CompiledFunction(
+        comp_entry = _CompiledFunction(
             fn_id=fn_id,
             entry_offset=entry_offset,
             num_regs=ctx.num_regs,
             init_rk=init_rk,
+            cap_token=cap_token,
             is_async=is_async,
             instruction_count=instr_count,
-        ))
+        )
+        if reserved_slot is not None:
+            self.compiled_fns[fn_id] = comp_entry
+        else:
+            self.compiled_fns.append(comp_entry)
         self.total_instructions += instr_count
         return fn_id
 
@@ -790,7 +1022,41 @@ class Level5BytecodeVMCompiler:
         for child_sc in sc.children:
             self._alloc_scope_bindings(ctx, child_sc, root_fn)
 
-    def _fuse_superinstructions(self, ir: List[IRItem]) -> List[IRItem]:
+    def _fuse_superinstructions(self, raw_ir: List[IRItem]) -> List[IRItem]:
+        _simple_stores = {
+            "OP_STORE_LOCAL", "OP_CELL_SET_LOCAL",
+            "OP_STORE_UPVAL", "OP_CELL_SET_UPVAL",
+            "OP_STORE_HEAP", "OP_STORE_PRIV_HEAP", "OP_STORE_EXT",
+        }
+        ir: List[IRItem] = []
+        m = len(raw_ir)
+        j = 0
+        while j < m:
+            c0 = raw_ir[j]
+            if isinstance(c0, _IRInstr):
+                if (
+                    c0.op == "OP_DUP"
+                    and j + 2 < m
+                    and isinstance(raw_ir[j + 1], _IRInstr)
+                    and isinstance(raw_ir[j + 2], _IRInstr)
+                    and raw_ir[j + 1].op in _simple_stores
+                    and raw_ir[j + 2].op == "OP_POP"
+                ):
+                    ir.append(raw_ir[j + 1])
+                    j += 3
+                    continue
+                if (
+                    c0.op == "OP_SET_PROP"
+                    and j + 1 < m
+                    and isinstance(raw_ir[j + 1], _IRInstr)
+                    and raw_ir[j + 1].op == "OP_POP"
+                ):
+                    ir.append(_IRInstr("OP_SET_PROP_VOID"))
+                    j += 2
+                    continue
+            ir.append(c0)
+            j += 1
+
         out: List[IRItem] = []
         n = len(ir)
         i = 0
@@ -805,6 +1071,14 @@ class Level5BytecodeVMCompiler:
                 i1, i2, i3 = ir[i + 1], ir[i + 2], ir[i + 3]
                 assert isinstance(i1, _IRInstr) and isinstance(i2, _IRInstr) and isinstance(i3, _IRInstr)
 
+                if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_LOAD_LOCAL" and i2.op == "OP_LOAD_LOCAL" and i3.op == "OP_SET_PROP_VOID":
+                    out.append(_IRInstr("OP_FUSED_SET_REG_IDX_VOID", (cur.args[0], i1.args[0], i2.args[0])))
+                    i += 4
+                    continue
+                if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_LOAD_LOCAL" and i2.op == "OP_GET_PROP" and i3.op == "OP_STORE_LOCAL":
+                    out.append(_IRInstr("OP_FUSED_GET_REG_IDX_STORE", (i3.args[0], cur.args[0], i1.args[0])))
+                    i += 4
+                    continue
                 if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_LOAD_LOCAL" and i2.op == "OP_ADD" and i3.op == "OP_STORE_LOCAL":
                     out.append(_IRInstr("OP_FUSED_ADD_REG3", (i3.args[0], cur.args[0], i1.args[0])))
                     i += 4
@@ -817,11 +1091,31 @@ class Level5BytecodeVMCompiler:
                     out.append(_IRInstr("OP_FUSED_REG_LT_IMM_JMPF", (cur.args[0], i1.args[0], i3.args[0])))
                     i += 4
                     continue
+                if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_LOAD_LOCAL" and i2.op in self._op_to_bin_subop and i3.op == "OP_STORE_LOCAL":
+                    out.append(_IRInstr("OP_FUSED_BIN_RR_STORE", (i3.args[0], cur.args[0], i1.args[0], self._op_to_bin_subop[i2.op])))
+                    i += 4
+                    continue
+                if cur.op == "OP_LOAD_LOCAL" and i1.op in ("OP_IMM_I8", "OP_IMM_I16") and i2.op in self._op_to_bin_subop and i3.op == "OP_STORE_LOCAL":
+                    out.append(_IRInstr("OP_FUSED_BIN_RI_STORE", (i3.args[0], cur.args[0], i1.args[0], self._op_to_bin_subop[i2.op])))
+                    i += 4
+                    continue
 
             if i + 2 < n and isinstance(ir[i + 1], _IRInstr) and isinstance(ir[i + 2], _IRInstr):
                 i1, i2 = ir[i + 1], ir[i + 2]
                 assert isinstance(i1, _IRInstr) and isinstance(i2, _IRInstr)
 
+                if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_LOAD_LOCAL" and i2.op == "OP_GET_PROP":
+                    out.append(_IRInstr("OP_FUSED_GET_REG_IDX", (cur.args[0], i1.args[0])))
+                    i += 3
+                    continue
+                if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_LOAD_LOCAL" and i2.op in self._op_to_bin_subop:
+                    out.append(_IRInstr("OP_FUSED_BIN_RR", (cur.args[0], i1.args[0], self._op_to_bin_subop[i2.op])))
+                    i += 3
+                    continue
+                if cur.op == "OP_LOAD_LOCAL" and i1.op in ("OP_IMM_I8", "OP_IMM_I16") and i2.op in self._op_to_bin_subop:
+                    out.append(_IRInstr("OP_FUSED_BIN_RI", (cur.args[0], i1.args[0], self._op_to_bin_subop[i2.op])))
+                    i += 3
+                    continue
                 if cur.op == "OP_LOAD_LOCAL" and i1.op == "OP_STR" and i2.op == "OP_GET_PROP":
                     out.append(_IRInstr("OP_FUSED_GET_REG_PROP", (cur.args[0], i1.args[0])))
                     i += 3
@@ -843,10 +1137,37 @@ class Level5BytecodeVMCompiler:
                     out.append(_IRInstr("OP_FUSED_MOV_REG", (i1.args[0], cur.args[0])))
                     i += 2
                     continue
+                if cur.op == "OP_GET_ARG" and i1.op == "OP_STORE_LOCAL":
+                    out.append(_IRInstr("OP_FUSED_ARG_TO_REG", (i1.args[0], cur.args[0])))
+                    i += 2
+                    continue
                 if cur.op in ("OP_INC_REG_PRE", "OP_INC_REG_POST") and i1.op == "OP_POP":
                     out.append(_IRInstr("OP_INC_REG_VOID", cur.args))
                     i += 2
                     continue
+                if cur.op == "OP_LT" and i1.op == "OP_JMP_FALSE":
+                    out.append(_IRInstr("OP_LT_JMPF", (i1.args[0],)))
+                    i += 2
+                    continue
+                if cur.op == "OP_SEQ" and i1.op == "OP_JMP_FALSE":
+                    out.append(_IRInstr("OP_SEQ_JMPF", (i1.args[0],)))
+                    i += 2
+                    continue
+                next_is_cmp_jmpf = (
+                    i1.op in ("OP_LT", "OP_SEQ")
+                    and i + 2 < n
+                    and isinstance(ir[i + 2], _IRInstr)
+                    and ir[i + 2].op == "OP_JMP_FALSE"
+                )
+                if not next_is_cmp_jmpf and i1.op in self._op_to_bin_subop:
+                    if cur.op in ("OP_IMM_I8", "OP_IMM_I16"):
+                        out.append(_IRInstr("OP_TOS_IMM_BIN", (cur.args[0], self._op_to_bin_subop[i1.op])))
+                        i += 2
+                        continue
+                    if cur.op == "OP_LOAD_LOCAL":
+                        out.append(_IRInstr("OP_TOS_REG_BIN", (cur.args[0], self._op_to_bin_subop[i1.op])))
+                        i += 2
+                        continue
 
             out.append(cur)
             i += 1
@@ -861,35 +1182,25 @@ class Level5BytecodeVMCompiler:
                     out.append(_IRJunk(self.rng.randbytes_list(self.rng.randint(1, 4))))
         return out
 
-    def _encrypt_string_at_site(self, fn_id: int, abs_ip_after_op: int, text: str) -> Tuple[int, int]:
+    def _get_or_add_lazy_string(self, text: str) -> Tuple[int, int, int]:
+        existing = self._str_dedup_map.get(text)
+        if existing is not None:
+            return existing
         payload = string_to_utf16_payload(text)
         off = len(self.str_blob)
-        length = len(payload)
-        if off + length > 0xFFFFFF:
-            raise VMUnsupportedConstruct("VM string vault exceeded 16MB u24 limit")
-
-        site_key = (
-            imul32(fn_id ^ self.str_c1, self.str_m1)
-            ^ imul32(abs_ip_after_op ^ self.str_c2, self.str_m2)
-            ^ self.base_master_key
-        ) & 0xFFFFFFFF
-
-        st = site_key
-        enc: List[int] = []
-        for j, b in enumerate(payload):
-            st = (imul32(st, self.str_lcg_a) + self.str_lcg_c) & 0xFFFFFFFF
-            mask = ((st >> self.str_shift) ^ (j * self.str_stride)) & 0xFF
-            enc.append((b ^ mask) & 0xFF)
-
-        st_v = site_key
-        dec = []
-        for j, c in enumerate(enc):
-            st_v = (imul32(st_v, self.str_lcg_a) + self.str_lcg_c) & 0xFFFFFFFF
-            dec.append((c ^ (((st_v >> self.str_shift) ^ (j * self.str_stride)) & 0xFF)) & 0xFF)
+        blen = len(payload)
+        if off + blen > 0xFFFFFF or blen > 0xFFFF:
+            raise VMUnsupportedConstruct("VM string vault exceeded u24/u16 bounds")
+        nonce16 = self.rng.randint(0x0101, 0xFEFE)
+        eff_nonce16 = (nonce16 ^ self.str_nonce_mask16) & 0xFFFF
+        tweak32 = ((eff_nonce16 << 16) | (blen & 0xFFFF)) & 0xFFFFFFFF
+        enc = arx_prf_stream_xor(self.lstr_prf_key[:16], tweak32, payload)
+        dec = arx_prf_stream_xor(self.lstr_prf_key[:16], tweak32, enc)
         assert utf16_payload_to_string(dec) == text
-
         self.str_blob.extend(enc)
-        return off, length
+        entry = (off, blen, nonce16)
+        self._str_dedup_map[text] = entry
+        return entry
 
     def _pack_u16_bytes(self, val: int) -> Tuple[int, int]:
         v = val & 0xFFFF
@@ -911,6 +1222,7 @@ class Level5BytecodeVMCompiler:
         self,
         fn_id: int,
         entry_offset: int,
+        cap_token: int,
         ir: List[IRItem],
     ) -> Tuple[List[int], int, int]:
         label_to_rel_pc: Dict[int, int] = {}
@@ -989,12 +1301,15 @@ class Level5BytecodeVMCompiler:
 
             if op in _ZERO_ARG_OPS:
                 pass
-            elif op in ("OP_IMM_I8", "OP_STR_JOIN"):
+            elif op in ("OP_IMM_I8", "OP_STR_JOIN", "OP_LOAD_STD"):
                 _emit_rolling_byte(args[0] & 0xFF)
             elif op in _U16_SINGLE_OPS or op == "OP_IMM_I16":
                 _emit_rolling_u16(args[0])
             elif op == "OP_IMM_I32":
                 _emit_rolling_u32(args[0])
+            elif op == "OP_IMM_F64":
+                for fb in struct.pack("<d", float(args[0])):
+                    _emit_rolling_byte(fb)
             elif op in ("OP_LOAD_UPVAL", "OP_STORE_UPVAL", "OP_CELL_GET_UPVAL", "OP_CELL_SET_UPVAL"):
                 if self.swap_upval_wire:
                     _emit_rolling_u16(args[1])
@@ -1003,37 +1318,62 @@ class Level5BytecodeVMCompiler:
                     _emit_rolling_byte(args[0] & 0xFF)
                     _emit_rolling_u16(args[1])
             elif op == "OP_CLOSURE":
+                child_fid = int(args[0])
+                child_cap = self.compiled_fns[child_fid].cap_token
+                wire_cap = self._encode_wire_cap(child_fid, child_cap)
                 if self.swap_closure_wire:
                     _emit_rolling_byte(args[1] & 0xFF)
-                    _emit_rolling_u16(args[0])
+                    _emit_rolling_u32(wire_cap)
                 else:
-                    _emit_rolling_u16(args[0])
+                    _emit_rolling_u32(wire_cap)
                     _emit_rolling_byte(args[1] & 0xFF)
-            elif op in ("OP_INC_REG_VOID", "OP_INC_REG_PRE", "OP_INC_REG_POST"):
+            elif op == "OP_PEER_CLOSURE":
+                masked_canon = (int(args[0]) ^ self.peer_canon_mask) & 0xFFFF
+                masked_rslot = (int(args[1]) ^ self.peer_slot_mask) & 0xFF
+                blinded_wcap = int(args[2]) & 0xFFFFFFFF
+                _emit_rolling_u16(masked_canon)
+                if self.swap_closure_wire:
+                    _emit_rolling_byte(masked_rslot)
+                    _emit_rolling_u32(blinded_wcap)
+                else:
+                    _emit_rolling_u32(blinded_wcap)
+                    _emit_rolling_byte(masked_rslot)
+            elif op in ("OP_INC_REG_VOID", "OP_INC_REG_PRE", "OP_INC_REG_POST", "OP_TOS_IMM_BIN", "OP_TOS_REG_BIN"):
                 _emit_rolling_u16(args[0])
                 _emit_rolling_byte(args[1] & 0xFF)
-            elif op in ("OP_FUSED_SET_REG_IMM", "OP_FUSED_MOV_REG"):
+            elif op in ("OP_FUSED_SET_REG_IMM", "OP_FUSED_MOV_REG", "OP_FUSED_ARG_TO_REG", "OP_FUSED_GET_REG_IDX"):
                 if self.swap_reg_imm_wire:
                     _emit_rolling_u16(args[1])
                     _emit_rolling_u16(args[0])
                 else:
                     _emit_rolling_u16(args[0])
                     _emit_rolling_u16(args[1])
-            elif op == "OP_FUSED_ADD_REG3":
+            elif op in ("OP_FUSED_BIN_RR", "OP_FUSED_BIN_RI"):
+                if self.swap_reg_imm_wire:
+                    _emit_rolling_u16(args[1])
+                    _emit_rolling_u16(args[0])
+                else:
+                    _emit_rolling_u16(args[0])
+                    _emit_rolling_u16(args[1])
+                _emit_rolling_byte(args[2] & 0xFF)
+            elif op in ("OP_FUSED_BIN_RR_STORE", "OP_FUSED_BIN_RI_STORE"):
+                for pidx in self.add3_perm:
+                    _emit_rolling_u16(args[pidx])
+                _emit_rolling_byte(args[3] & 0xFF)
+            elif op in ("OP_FUSED_ADD_REG3", "OP_FUSED_GET_REG_IDX_STORE", "OP_FUSED_SET_REG_IDX_VOID"):
                 for pidx in self.add3_perm:
                     _emit_rolling_u16(args[pidx])
             elif op == "OP_STR":
-                abs_ip_after = entry_offset + instr_start_rel + 6
-                off, blen = self._encrypt_string_at_site(fn_id, abs_ip_after, args[0])
+                off, blen, nonce16 = self._get_or_add_lazy_string(args[0])
                 if self.swap_str_wire:
                     _emit_rolling_u16(blen)
                     _emit_rolling_u24(off)
                 else:
                     _emit_rolling_u24(off)
                     _emit_rolling_u16(blen)
+                _emit_rolling_u16(nonce16)
             elif op in ("OP_STR_HOT", "OP_FUSED_GET_REG_PROP", "OP_FUSED_LOAD_ROOT_PROP"):
-                abs_ip_after = entry_offset + instr_start_rel + 8
-                off, blen = self._encrypt_string_at_site(fn_id, abs_ip_after, args[1])
+                off, blen, nonce16 = self._get_or_add_lazy_string(args[1])
                 _emit_rolling_u16(args[0])
                 if self.swap_str_wire:
                     _emit_rolling_u16(blen)
@@ -1041,6 +1381,7 @@ class Level5BytecodeVMCompiler:
                 else:
                     _emit_rolling_u24(off)
                     _emit_rolling_u16(blen)
+                _emit_rolling_u16(nonce16)
             elif op in _BRANCH_OPS:
                 _emit_branch_target_and_delta(args[0], is_try_push=False)
             elif op == "OP_TRY_PUSH":
@@ -1055,10 +1396,13 @@ class Level5BytecodeVMCompiler:
             assert len(code_bytes) - instr_start_rel == _ir_item_byte_size(item)
             can_fallthrough = (op not in _UNCOND_TERMINATORS)
 
-        master_low = self.base_master_key & 0xFFFF
+        try_pad_low = self.wire_cap_pad32 & 0xFFFF
         for patch_pos, rk_at_branch, target_lbl, is_try_push in patches:
             target_rk = label_entry_rk[target_lbl]
-            val16 = ((target_rk ^ master_low) if is_try_push else (rk_at_branch ^ target_rk)) & 0xFFFF
+            val16 = (
+                (target_rk ^ try_pad_low ^ cap_token ^ self.sg_target16)
+                if is_try_push else (rk_at_branch ^ target_rk)
+            ) & 0xFFFF
             b0, b1 = self._pack_u16_bytes(val16)
             code_bytes[patch_pos] = b0
             code_bytes[patch_pos + 1] = b1
@@ -1077,15 +1421,33 @@ class Level5BytecodeVMCompiler:
                     ctx.emit("OP_CELL_GET_UPVAL" if is_boxed else "OP_LOAD_UPVAL", depth, reg)
                 return
 
-            if b.scope.kind == "module" and self._is_immutable_root_binding(b):
-                ctx.emit("OP_LOAD_ROOT", self._get_root_slot(ident.name))
-                return
+            if b.scope.kind == "module":
+                peer_hit = self.peer_fn_directory.get(ident.name)
+                if peer_hit is not None:
+                    self.uses_peer_closure = True
+                    ctx.emit("OP_PEER_CLOSURE", peer_hit[0], peer_hit[1], peer_hit[2])
+                    return
+                if ident.name in self.priv_heap_map:
+                    self.uses_priv_heap = True
+                    ctx.emit("OP_LOAD_PRIV_HEAP", (self.priv_heap_map[ident.name] ^ self.priv_heap_slot_mask) & 0xFFFF)
+                    return
+                if ident.name in self.shared_heap_map:
+                    self.uses_shared_heap = True
+                    ctx.emit("OP_LOAD_HEAP", (self.shared_heap_map[ident.name] ^ self.heap_slot_mask) & 0xFFFF)
+                    return
+                if self._is_immutable_root_binding(b):
+                    ctx.emit("OP_LOAD_ROOT", self._get_root_slot(ident.name))
+                    return
 
             ctx.emit("OP_LOAD_EXT", self._get_mut_ext_id(ident.name))
             return
 
         if ident.name == "globalThis":
             ctx.emit("OP_LOAD_ROOT", 0)
+            return
+        std_phys = self._std_key_to_phys.get(ident.name)
+        if std_phys is not None:
+            ctx.emit("OP_LOAD_STD", (std_phys ^ self.std_slot_mask) & 0xFF)
             return
         ctx.emit("OP_LOAD_ROOT", 0)
         self._emit_vm_string(ctx, ident.name, force_split=True)
@@ -1105,6 +1467,14 @@ class Level5BytecodeVMCompiler:
                 return
             if b.is_const:
                 raise VMUnsupportedConstruct("Assignment to module const")
+            if fallback_name in self.priv_heap_map:
+                self.uses_priv_heap = True
+                ctx.emit("OP_STORE_PRIV_HEAP", (self.priv_heap_map[fallback_name] ^ self.priv_heap_slot_mask) & 0xFFFF)
+                return
+            if fallback_name in self.shared_heap_map:
+                self.uses_shared_heap = True
+                ctx.emit("OP_STORE_HEAP", (self.shared_heap_map[fallback_name] ^ self.heap_slot_mask) & 0xFFFF)
+                return
             ctx.emit("OP_STORE_EXT", self._get_mut_ext_id(fallback_name))
             return
 
@@ -1602,18 +1972,18 @@ class Level5BytecodeVMCompiler:
             if expr.is_int:
                 self._emit_int_immediate(ctx, int(expr.value))
             else:
-                ctx.emit("OP_CONST", self._add_float_or_bigint_const("flt", expr.value, expr.clone()))
+                ctx.emit("OP_IMM_F64", float(expr.value))
             return
         if t is ast.BigIntLiteral:
-            ctx.emit("OP_CONST", self._add_float_or_bigint_const("big", expr.raw, expr.clone()))
+            canon_bi = expr.raw[:-1].replace("_", "") if expr.raw.endswith("n") else expr.raw.replace("_", "")
+            self._emit_vm_string(ctx, canon_bi, force_split=False)
+            ctx.emit("OP_BIGINT")
             return
         if t is ast.StringLiteral:
             self._emit_vm_string(ctx, expr.value, force_split=False)
             return
         if t is ast.RegExpLiteral:
-            ctx.emit("OP_LOAD_ROOT", 0)
-            self._emit_vm_string(ctx, "RegExp", force_split=True)
-            ctx.emit("OP_GET_PROP")
+            ctx.emit("OP_LOAD_STD", (self._std_key_to_phys["RegExp"] ^ self.std_slot_mask) & 0xFF)
             self._emit_vm_string(ctx, expr.pattern, force_split=False)
             self._emit_vm_string(ctx, expr.flags, force_split=False)
             ctx.emit("OP_NEW", 2)
@@ -1631,9 +2001,7 @@ class Level5BytecodeVMCompiler:
                         ctx.emit("OP_ADD")
                     first_emitted = True
                 if idx < len(expr.expressions):
-                    ctx.emit("OP_LOAD_ROOT", 0)
-                    self._emit_vm_string(ctx, "String", force_split=True)
-                    ctx.emit("OP_GET_PROP")
+                    ctx.emit("OP_LOAD_STD", (self._std_key_to_phys["String"] ^ self.std_slot_mask) & 0xFF)
                     self._compile_expr(ctx, expr.expressions[idx])
                     ctx.emit("OP_CALL", 1)
                     if first_emitted:
@@ -2094,47 +2462,454 @@ class Level5BytecodeVMCompiler:
 
         raise VMUnsupportedConstruct("Unsupported compound assignment target")
 
-    def _compute_custom_checksum(self, data: List[int]) -> int:
-        h = self.chk_basis & 0xFFFFFFFF
-        for b in data:
-            h = imul32(h ^ (b & 0xFF), self.chk_mult)
-        return h & 0xFFFFFFFF
-
-    def _build_vm_runtime_ast(
-        self,
-        peer_sync_vm_names: Optional[Sequence[str]] = None,
-    ) -> List[ast.Node]:
+    def _prepare_vm_functions_ast(self) -> List[Tuple[str, str]]:
         n = self.names
         bc_var = n.next_name("vmbc")
         str_var = n.next_name("vmsb")
-        consts_var = n.next_name("vmc")
         roots_var = n.next_name("vmrt")
         meta_var = n.next_name("vmm")
-        mkey_var = n.next_name("vmk")
-        dec_str_fn = n.next_name("vmds")
+        cap_k4_var = n.next_name("vmck")
+        peer_k4_var = n.next_name("vmpk")
+        lstr_k4_var = n.next_name("vmlk")
+        wire_pad_var = n.next_name("vmwp")
+        disp_byte_var = n.next_name("vmdb")
+        hot_seed_var = n.next_name("vmhs")
+        hot_mult_var = n.next_name("vmhm")
         hot_cac_var = n.next_name("vmhc")
-        hot_xor_var = n.next_name("vmhx")
+        hot_tag_var = n.next_name("vmht")
+        intr_var = n.next_name("vmi")
+        std_var = n.next_name("vmst")
+        sg_var = n.next_name("vmsg")
+        sg_cnt_var = n.next_name("vmsc")
+        peers_var = n.next_name("vmpr")
+        f8_var = n.next_name("vmf8")
+        fd_var = n.next_name("vmfd")
+        m4_var = n.next_name("vmm4")
+        d4_var = n.next_name("vmd4")
+        cap_ok_var = n.next_name("vmco")
+        cap_seen_var = n.next_name("vmcs")
+        ubp_var = n.next_name("vmub")
+        urg_var = n.next_name("vmur")
+        urk_var = n.next_name("vmuk")
+        clos_wm_var = n.next_name("vmwm")
+        p_ops_var = n.next_name("vmpo")
+        p_icon_var = n.next_name("vmpi")
+        p_ic_pc_var = n.next_name("vmcp")
+        p_ic_rk_var = n.next_name("vmcr")
+        p_ic_op_var = n.next_name("vmco1")
+        p_ic_np_var = n.next_name("vmcn")
+        p_ic_nr_var = n.next_name("vmck1")
+        p_ic_a0_var = n.next_name("vmc0")
+        p_ic_a1_var = n.next_name("vmc1")
+        p_ic_a2_var = n.next_name("vmc2")
+        p_ic_a3_var = n.next_name("vmc3")
+        p_is_off_var = n.next_name("vmso")
+        p_is_val_var = n.next_name("vmsv")
+        rpool_var = n.next_name("vmrp")
+        rpsp_var = n.next_name("vmrs")
+        spool_var = n.next_name("vmsp")
+        spsp_var = n.next_name("vmss")
+        earg_var = n.next_name("vmea")
+        step_b_fn = n.next_name("vmst1")
+        dec_str_fn = n.next_name("vmds")
+        get_prop_fn = n.next_name("vmgp")
+        meta_unlock_fn = n.next_name("vmmu")
+        mk_clos_fn = n.next_name("vmmc")
+        mk_peer_fn = n.next_name("vmmp")
         ext_get_fn = n.next_name("vmeg")
         ext_set_fn = n.next_name("vmes")
         unlock_fn = n.next_name("vmul")
         unlocked_flag = n.next_name("vmok")
 
-        kw0, kw1, kw2, _ = self.pk_words
-        bc_cipher = BytecodeCipher(self.rng.fork("vm_bc_cipher"), n, ext_key_word=kw0)
-        enc_bc = bc_cipher.encrypt_bytecode(self.bytecode)
+        if self.uses_priv_heap and not self.priv_heap_var:
+            self.priv_heap_var = n.next_name("vmph")
 
-        str_cipher = BytecodeCipher(self.rng.fork("vm_str_cipher"), n, ext_key_word=kw1)
-        enc_str = str_cipher.encrypt_bytecode(self.str_blob if self.str_blob else [0])
+        s = self.suite
+        mk_ek = self.rng.randint(0x17, 0xE7)
+        ek_args = ",".join(f"{hex(ord(c) ^ mk_ek)}^{hex(mk_ek)}" for c in "E_KEY")
+        if self.pack_key is not None:
+            flush_call = f"{self.pk_flush_fn_name}();" if self.pk_flush_fn_name else ""
+            lazy_unlock_call = (
+                f"if(!{unlocked_flag}){unlock_fn}();"
+                f"if(!{unlocked_flag}){s.fault_fn}({s.fcc_fn}({ek_args}));"
+                f"{flush_call}"
+            )
+        else:
+            lazy_unlock_call = f"if(!{unlocked_flag}){s.fault_fn}({s.fcc_fn}({ek_args}));"
 
-        expected_bc_hash = self._compute_custom_checksum(self.bytecode)
+        ephem_vars = {
+            "p_ops": p_ops_var, "p_icon": p_icon_var,
+            "p_ic_pc": p_ic_pc_var, "p_ic_rk": p_ic_rk_var, "p_ic_op": p_ic_op_var,
+            "p_ic_np": p_ic_np_var, "p_ic_nr": p_ic_nr_var,
+            "p_ic_a0": p_ic_a0_var, "p_ic_a1": p_ic_a1_var, "p_ic_a2": p_ic_a2_var, "p_ic_a3": p_ic_a3_var,
+            "p_is_off": p_is_off_var, "p_is_val": p_is_val_var,
+            "rpool": rpool_var, "rpsp": rpsp_var,
+            "spool": spool_var, "spsp": spsp_var,
+            "earg": earg_var,
+        }
 
-        consts_decl = ast.VariableDeclaration(
-            kind="const",
-            declarations=[ast.VariableDeclarator(
-                id=ast.Identifier(consts_var),
-                init=ast.ArrayExpression(elements=list(self.const_nodes)),
-            )],
+        common_kwargs = dict(
+            bc_var=bc_var,
+            str_var=str_var,
+            roots_var=roots_var,
+            wire_pad_var=wire_pad_var,
+            disp_byte_var=disp_byte_var,
+            intr_var=intr_var,
+            std_var=std_var,
+            sg_var=sg_var,
+            sg_cnt_var=sg_cnt_var,
+            peers_var=peers_var,
+            heap_var=self.shared_heap_var,
+            priv_heap_var=self.priv_heap_var,
+            peer_k4_var=peer_k4_var,
+            peer_memo_var=self.peer_memo_var,
+            f8_var=f8_var,
+            fd_var=fd_var,
+            ubp_var=ubp_var,
+            urg_var=urg_var,
+            urk_var=urk_var,
+            clos_wm_var=clos_wm_var,
+            ephem_vars=ephem_vars,
+            step_b_fn=step_b_fn,
+            dec_str_fn=dec_str_fn,
+            get_prop_fn=get_prop_fn,
+            meta_unlock_fn=meta_unlock_fn,
+            mk_clos_fn=mk_clos_fn,
+            mk_peer_fn=mk_peer_fn,
+            ext_get_fn=ext_get_fn,
+            ext_set_fn=ext_set_fn,
+            lazy_unlock_call=lazy_unlock_call,
         )
+
+        sync_vm_js = self._emit_vm_interpreter_js(
+            fn_name=self.vm_exec_sync_name,
+            is_async=False,
+            **common_kwargs,
+        )
+        sync_vm_nodes = parse_js(sync_vm_js, "<l5_v6_sync_vm>").body
+        assert len(sync_vm_nodes) == 1
+        sync_exact_src = generate_js(sync_vm_nodes[0])
+
+        entries: List[Tuple[str, str]] = [(self.vm_exec_sync_name, sync_exact_src)]
+        async_vm_nodes: List[ast.Node] = []
+        async_exact_src = ""
+        if self.has_async_vm_fn:
+            async_vm_js = self._emit_vm_interpreter_js(
+                fn_name=self.vm_exec_async_name,
+                is_async=True,
+                **common_kwargs,
+            )
+            async_vm_nodes = parse_js(async_vm_js, "<l5_v6_async_vm>").body
+            assert len(async_vm_nodes) == 1
+            async_exact_src = generate_js(async_vm_nodes[0])
+            entries.append((self.vm_exec_async_name, async_exact_src))
+
+        self._rt_vars = {
+            "bc_var": bc_var,
+            "str_var": str_var,
+            "roots_var": roots_var,
+            "meta_var": meta_var,
+            "cap_k4_var": cap_k4_var,
+            "peer_k4_var": peer_k4_var,
+            "lstr_k4_var": lstr_k4_var,
+            "wire_pad_var": wire_pad_var,
+            "disp_byte_var": disp_byte_var,
+            "hot_seed_var": hot_seed_var,
+            "hot_mult_var": hot_mult_var,
+            "hot_cac_var": hot_cac_var,
+            "hot_tag_var": hot_tag_var,
+            "intr_var": intr_var,
+            "std_var": std_var,
+            "sg_var": sg_var,
+            "sg_cnt_var": sg_cnt_var,
+            "peers_var": peers_var,
+            "f8_var": f8_var,
+            "fd_var": fd_var,
+            "m4_var": m4_var,
+            "d4_var": d4_var,
+            "cap_ok_var": cap_ok_var,
+            "cap_seen_var": cap_seen_var,
+            "ubp_var": ubp_var,
+            "urg_var": urg_var,
+            "urk_var": urk_var,
+            "clos_wm_var": clos_wm_var,
+            "ephem_vars": ephem_vars,
+            "step_b_fn": step_b_fn,
+            "dec_str_fn": dec_str_fn,
+            "get_prop_fn": get_prop_fn,
+            "meta_unlock_fn": meta_unlock_fn,
+            "mk_clos_fn": mk_clos_fn,
+            "mk_peer_fn": mk_peer_fn,
+            "ext_get_fn": ext_get_fn,
+            "ext_set_fn": ext_set_fn,
+            "unlock_fn": unlock_fn,
+            "unlocked_flag": unlocked_flag,
+            "sync_vm_nodes": sync_vm_nodes,
+            "async_vm_nodes": async_vm_nodes,
+            "sync_exact_src": sync_exact_src,
+            "async_exact_src": async_exact_src,
+        }
+        return entries
+
+    def _build_intrinsic_init_js(
+        self,
+        str_var: str,
+        lstr_k4_var: str,
+        intr_var: str,
+        std_var: str,
+    ) -> str:
+        n = self.names
+        s = self.suite
+        v_iw = n.next_name("iw")
+        v_ip = n.next_name("ip")
+        v_ib = n.next_name("ib")
+        v_o4 = n.next_name("o4")
+        v_bk = n.next_name("bk")
+        v_ps = n.next_name("ps")
+        v_lm = n.next_name("lm")
+        v_ij = n.next_name("ij")
+        v_il = n.next_name("il")
+        v_ws = n.next_name("ws")
+        v_wc = n.next_name("wc")
+        v_di = n.next_name("di")
+        v_pi = n.next_name("pi")
+        v_gr = n.next_name("gr")
+        p_o = n.next_name("o")
+        p_k = n.next_name("k")
+        p_v = n.next_name("v")
+        p_e = n.next_name("e")
+        v_s = n.next_name("s")
+        v_y = n.next_name("y")
+        v_r = n.next_name("r")
+        v_a = n.next_name("a")
+        v_ks = n.next_name("ks")
+        v_qi = n.next_name("qi")
+
+        p0, p1, p2, p3, p4, p5, p6, p7, p8, p9 = self.intr_perm
+        n_intr_w = len(_VM_INTRINSIC_WORDS)
+        n_std_g = len(_VM_STD_GLOBALS)
+        total_w = n_intr_w + n_std_g
+        L = self._intr_logical_to_dec
+
+        dec_indices_js = ",".join(str(L[n_intr_w + i]) for i in range(n_std_g))
+        phys_indices_js = ",".join(str(self.std_perm[i]) for i in range(n_std_g))
+        u_slot = self._std_key_to_phys["__UNDEF"]
+        nl_slot = self._std_key_to_phys["__NULL"]
+        tr_slot = self._std_key_to_phys["__TRUE"]
+        fa_slot = self._std_key_to_phys["__FALSE"]
+
+        return (
+            f"{{const {v_iw}=[],{v_ib}=new {s.u8_ctor}({self.intr_blob_len}),{v_o4}=new {s.u32_ctor}(4);"
+            f"for(let {v_bk}=0,{v_ps}=0;{v_ps}<{self.intr_blob_len};{v_bk}++){{"
+            f"{s.prf4_fn}({lstr_k4_var},{split_const_js(self.rng, self.intr_tweak32)},{v_bk},{v_o4});"
+            f"const {v_lm}={self.intr_blob_len}-{v_ps}<16?{self.intr_blob_len}-{v_ps}:16;"
+            f"for(let {v_ij}=0;{v_ij}<{v_lm};{v_ij}++)"
+            f"{v_ib}[{v_ps}+{v_ij}]=({str_var}[{v_ps}+{v_ij}]^(({v_o4}[{v_ij}>>>2]>>>(({v_ij}&3)<<3))&255))&255;"
+            f"{v_ps}+={v_lm};}}"
+            f"{v_o4}.fill(0);{str_var}.fill(0,0,{self.intr_blob_len});"
+            f"let {v_ip}=0,{v_wc}=0;"
+            f"while({v_ip}<{self.intr_blob_len}){{const {v_il}={v_ib}[{v_ip}++];"
+            f"if({v_ip}+{v_il}>{self.intr_blob_len})break;"
+            f"let {v_ws}=\"\";for(let {v_ij}=0;{v_ij}<{v_il};{v_ij}++){v_ws}+={s.fcc_fn}({v_ib}[{v_ip}++]);"
+            f"{v_iw}[{v_wc}++]={v_ws};}}"
+            f"{v_ib}.fill(0);"
+            f"if({v_wc}>={total_w}){{"
+            f"const {v_gr}=globalThis[{v_iw}[{L[7]}]],{p_v}={v_iw}[{L[11]}],"
+            f"{v_s}={v_iw}[{L[12]}],{v_y}={v_iw}[{L[13]}],{v_r}={v_iw}[{L[14]}],"
+            f"{v_ks}={v_iw}[{L[8]}],{v_a}={v_iw}[{L[9]}],{v_qi}={v_iw}[{L[10]}],{v_il}={s.sym_ctor}[{v_iw}[{L[5]}]];"
+            f"{intr_var}[{p0}]=({p_o},{p_k},{p_e})=>{s.defp_fn}({p_o},{p_k},{{[{p_v}]:{p_e},[{v_s}]:!0,[{v_y}]:!0,[{v_r}]:!0}});"
+            f"{intr_var}[{p1}]=({p_o},{p_e})=>{s.asgn_fn}({p_o},{p_e});"
+            f"{intr_var}[{p2}]=({p_o},{p_e})=>{{const {v_bk}=new {s.set_ctor}(),{v_ps}={{}};"
+            f"for(let {v_ij}=0;{v_ij}<{p_e}.length;{v_ij}++){v_bk}.add({v_gr}({p_e}[{v_ij}]));"
+            f"if({p_o}!=null){{const {v_lm}={s.keys_fn}({p_o});"
+            f"for(let {v_ij}=0;{v_ij}<{v_lm}.length;{v_ij}++){{const {p_k}={v_lm}[{v_ij}];if(!{v_bk}[{v_ks}]({p_k})){v_ps}[{p_k}]={p_o}[{p_k}];}}}}"
+            f"return {v_ps};}};"
+            f"{intr_var}[{p3}]={p_o}=>{p_o}[{v_il}]();"
+            f"{intr_var}[{p4}]={p_o}=>{{const {p_k}={p_o}[{v_a}]();return {p_k}[{v_qi}]?0:[{p_k}[{p_v}]];}};"
+            f"{intr_var}[{p5}]={p_o}=>{{const {v_bk}=[];let {v_ij}=0;for(;;){{const {p_k}={p_o}[{v_a}]();if({p_k}[{v_qi}])return {v_bk};{v_bk}[{v_ij}++]={p_k}[{p_v}];}}}};"
+            f"{intr_var}[{p6}]={p_o}=>typeof {p_o};"
+            f"{intr_var}[{p7}]=({p_o},{p_k})=>({p_o} instanceof {p_k});"
+            f"{intr_var}[{p8}]=({p_o},{p_k})=>({p_o} in {p_k});"
+            f"{intr_var}[{p9}]=({p_o},{p_k})=>delete {p_o}[{p_k}];"
+            f"const {v_di}=[{dec_indices_js}],{v_pi}=[{phys_indices_js}];"
+            f"for(let {v_ij}=0;{v_ij}<{n_std_g};{v_ij}++){std_var}[{v_pi}[{v_ij}]]=globalThis[{v_iw}[{v_di}[{v_ij}]]];"
+            f"{std_var}[{u_slot}]=void 0;{std_var}[{nl_slot}]=null;{std_var}[{tr_slot}]=!0;{std_var}[{fa_slot}]=!1;}}"
+            f"{v_iw}.length=0;}}"
+        )
+
+    def _build_encrypted_fn_meta_bytes(self) -> bytes:
+        out = bytearray()
+        t1 = (self.sg_target16 ^ self.cap_tweak_salt) & 0xFFFFFFFF
+        for fn in self.compiled_fns:
+            t0 = (((fn.cap_token & 0xFFFF) << 16) | (fn.fn_id & 0xFFFF)) & 0xFFFFFFFF
+            w0, w1, w2, _ = arx_prf4(self.cap_key4, t0, t1)
+            enc_offset = (fn.entry_offset ^ (w0 & 0xFFFF)) & 0xFFFF
+            enc_regs = (fn.num_regs ^ ((w0 >> 16) & 0xFFFF)) & 0xFFFF
+            enc_rk = (fn.init_rk ^ (w1 & 0xFFFF)) & 0xFFFF
+            cap_mac16 = (((w1 >> 16) ^ (w2 & 0xFFFF)) & 0xFFFF)
+            logical = (enc_offset, enc_regs, enc_rk, cap_mac16)
+            permuted = [0, 0, 0, 0]
+            for l_idx, p_idx in enumerate(self.meta_perm):
+                permuted[p_idx] = logical[l_idx]
+            out.extend(struct.pack("<4H", *permuted))
+        return bytes(out)
+
+    def _finalize_vm_runtime_ast(self) -> List[ast.Node]:
+        if not self._rt_vars:
+            self._prepare_vm_functions_ast()
+
+        n = self.names
+        s = self.suite
+        rt = self._rt_vars
+        bc_var: str = rt["bc_var"]
+        str_var: str = rt["str_var"]
+        roots_var: str = rt["roots_var"]
+        meta_var: str = rt["meta_var"]
+        cap_k4_var: str = rt["cap_k4_var"]
+        peer_k4_var: str = rt["peer_k4_var"]
+        lstr_k4_var: str = rt["lstr_k4_var"]
+        wire_pad_var: str = rt["wire_pad_var"]
+        disp_byte_var: str = rt["disp_byte_var"]
+        hot_seed_var: str = rt["hot_seed_var"]
+        hot_mult_var: str = rt["hot_mult_var"]
+        hot_cac_var: str = rt["hot_cac_var"]
+        hot_tag_var: str = rt["hot_tag_var"]
+        intr_var: str = rt["intr_var"]
+        std_var: str = rt["std_var"]
+        sg_var: str = rt["sg_var"]
+        sg_cnt_var: str = rt["sg_cnt_var"]
+        peers_var: str = rt["peers_var"]
+        f8_var: str = rt["f8_var"]
+        fd_var: str = rt["fd_var"]
+        m4_var: str = rt["m4_var"]
+        d4_var: str = rt["d4_var"]
+        cap_ok_var: str = rt["cap_ok_var"]
+        cap_seen_var: str = rt["cap_seen_var"]
+        ubp_var: str = rt["ubp_var"]
+        urg_var: str = rt["urg_var"]
+        urk_var: str = rt["urk_var"]
+        clos_wm_var: str = rt["clos_wm_var"]
+        ephem_vars: Dict[str, str] = rt["ephem_vars"]
+        step_b_fn: str = rt["step_b_fn"]
+        dec_str_fn: str = rt["dec_str_fn"]
+        get_prop_fn: str = rt["get_prop_fn"]
+        meta_unlock_fn: str = rt["meta_unlock_fn"]
+        mk_clos_fn: str = rt["mk_clos_fn"]
+        mk_peer_fn: str = rt["mk_peer_fn"]
+        ext_get_fn: str = rt["ext_get_fn"]
+        ext_set_fn: str = rt["ext_set_fn"]
+        unlock_fn: str = rt["unlock_fn"]
+        unlocked_flag: str = rt["unlocked_flag"]
+        sync_vm_nodes: List[ast.Node] = rt["sync_vm_nodes"]
+        async_vm_nodes: List[ast.Node] = rt["async_vm_nodes"]
+        sync_exact_src: str = rt["sync_exact_src"]
+        async_exact_src: str = rt["async_exact_src"]
+
+        bc_plain = bytes(self.bytecode if self.bytecode else [0])
+        str_plain = bytes(self.str_blob if self.str_blob else [0])
+        meta_plain = self._build_encrypted_fn_meta_bytes()
+
+        bc_alpha = make_shuffled_alphabet(self.rng)
+        str_alpha = make_shuffled_alphabet(self.rng)
+        meta_alpha = make_shuffled_alphabet(self.rng)
+        blind_alpha = make_shuffled_alphabet(self.rng)
+
+        dom_bc = f"{self.dom_tag}:b"
+        dom_str = f"{self.dom_tag}:s"
+        dom_meta = f"{self.dom_tag}:m"
+
+        enc_bc_b64 = seal_authenticated_chacha20_container(
+            self.bc_enc_key,
+            self.bc_mac_key,
+            self.rng.unique_nonce12(f"bc_p{self.part_idx}"),
+            dom_bc,
+            bc_plain,
+            bc_alpha,
+        )
+        enc_str_b64 = seal_authenticated_chacha20_container(
+            self.str_enc_key,
+            self.str_mac_key,
+            self.rng.unique_nonce12(f"str_p{self.part_idx}"),
+            dom_str,
+            str_plain,
+            str_alpha,
+        )
+        enc_meta_b64 = seal_authenticated_chacha20_container(
+            self.meta_enc_key,
+            self.meta_mac_key,
+            self.rng.unique_nonce12(f"meta_p{self.part_idx}"),
+            dom_meta,
+            meta_plain,
+            meta_alpha,
+        )
+
+        from ..ciphers import decode_custom64
+        bc_env_raw = bytes(decode_custom64(enc_bc_b64, bc_alpha))
+        bc_env_sha256 = hashlib.sha256(bc_env_raw).digest()
+
+        own_vm_pairs: List[Tuple[str, str]] = [(self.vm_exec_sync_name, sync_exact_src)]
+        if self.has_async_vm_fn:
+            own_vm_pairs.append((self.vm_exec_async_name, async_exact_src))
+        ts_join_expr = "+".join(f"{s.ts_call_fn}({vm_nm})" for vm_nm, _ in own_vm_pairs)
+        concat_own_src = "".join(src for _, src in own_vm_pairs)
+        raw_u16 = concat_own_src.encode("utf-16-le", "surrogatepass")
+        expected_ts_hash = self.ab_basis & 0xFFFFFFFF
+        for u_idx in range(0, len(raw_u16), 2):
+            cu = raw_u16[u_idx] | (raw_u16[u_idx + 1] << 8)
+            expected_ts_hash = imul32(expected_ts_hash ^ cu, self.ab_mult)
+        blinded_ts_mask = (expected_ts_hash ^ self.ab_target) & 0xFFFFFFFF
+
+        v_ab = n.next_name("ab")
+        v_ts = n.next_name("ts")
+        v_th = n.next_name("th")
+        v_ti = n.next_name("ti")
+        if self.anti_beautify:
+            ab_setup_js = (
+                f"const {v_ts}={ts_join_expr};"
+                f"let {v_th}={split_const_js(self.rng, self.ab_basis)};"
+                f"if(!({s.qjs_mode_var}&(({v_ts}.length>>>8)===0))){{for(let {v_ti}=0;{v_ti}<{v_ts}.length;{v_ti}++)"
+                f"{v_th}={s.imul_fn}({v_th}^{v_ts}.charCodeAt({v_ti}),{split_const_js(self.rng, self.ab_mult)})>>>0;}}"
+                f"const {v_ab}=({s.qjs_mode_var}&(({v_ts}.length>>>8)===0))?{split_const_js(self.rng, self.ab_target)}:(({v_th}^{split_const_js(self.rng, blinded_ts_mask)})>>>0);"
+            )
+        else:
+            ab_setup_js = f"const {v_ab}={split_const_js(self.rng, self.ab_target)};"
+
+        bound_idents = [self.vm_exec_sync_name, mk_clos_fn]
+        if self.has_async_vm_fn:
+            bound_idents.append(self.vm_exec_async_name)
+        if self.uses_peer_closure:
+            bound_idents.append(mk_peer_fn)
+        if self.ext_mut_names:
+            bound_idents.extend([ext_get_fn, ext_set_fn])
+        if self.pack_key is not None:
+            bound_idents.append(unlock_fn)
+        ig_setup_js, v_ig, expected_ig_hash = build_ident_keybind_entangled_js(
+            self.rng,
+            n,
+            bound_idents,
+            num_sentinel_props=3,
+        )
+
+        expected_pre48 = (
+            bc_env_sha256
+            + struct.pack(
+                "<4I",
+                expected_ig_hash & 0xFFFFFFFF,
+                s.expected_struct_sig & 0xFFFFFFFF,
+                self.ab_target & 0xFFFFFFFF,
+                self.part_domain_u32 & 0xFFFFFFFF,
+            )
+        )
+        assert len(expected_pre48) == 48
+        expected_rt_share32 = bytearray(hashlib.sha256(expected_pre48).digest())
+        if self.pk_part_key32 is not None:
+            for idx_b in range(32):
+                expected_rt_share32[idx_b] ^= self.pk_part_key32[idx_b]
+        blinded_master32 = bytes(
+            self.vm_master_key[idx_b] ^ expected_rt_share32[idx_b]
+            for idx_b in range(32)
+        )
+        blinded_master_b64 = encode_custom64(list(blinded_master32), blind_alpha)
 
         roots_decl = ast.VariableDeclaration(
             kind="const",
@@ -2144,225 +2919,313 @@ class Level5BytecodeVMCompiler:
             )],
         )
 
-        master_low = self.base_master_key & 0xFFFF
-        meta_entries: List[str] = []
-        for fn in self.compiled_fns:
-            logical_tuple = [
-                fn.entry_offset ^ self.meta_pc_mask,
-                fn.num_regs ^ self.meta_reg_mask,
-                fn.init_rk ^ master_low,
-                self.rng.randint(0x100, 0x7FFF),
-            ]
-            permuted = [0, 0, 0, 0]
-            for logical_idx, phys_idx in enumerate(self.meta_perm):
-                permuted[phys_idx] = logical_tuple[logical_idx]
-            meta_entries.append("[" + ",".join(hex(x) for x in permuted) + "]")
-        meta_entries_js = ",".join(meta_entries)
+        aux_decls: List[ast.Node] = []
+        if self.uses_priv_heap:
+            aux_decls.append(ast.VariableDeclaration(
+                kind="const",
+                declarations=[ast.VariableDeclarator(
+                    id=ast.Identifier(self.priv_heap_var),
+                    init=ast.ArrayExpression(elements=[]),
+                )],
+            ))
+        if self.uses_peer_closure:
+            aux_decls.append(ast.VariableDeclaration(
+                kind="const",
+                declarations=[ast.VariableDeclarator(
+                    id=ast.Identifier(peers_var),
+                    init=ast.ArrayExpression(elements=[ast.Identifier(rn) for rn in self.peer_runner_names]),
+                )],
+            ))
+
+        sync_sh16 = self._compute_self_guard_hash16(sync_exact_src)
+        sg_nums = [self.sg_target16, (sync_sh16 ^ self.sg_target16) & 0xFFFF]
+        if self.has_async_vm_fn:
+            async_sh16 = self._compute_self_guard_hash16(async_exact_src)
+            sg_nums.extend([self.sg_target16, (async_sh16 ^ self.sg_target16) & 0xFFFF])
+        sg_js_elems = ",".join(hex(v) for v in sg_nums)
 
         ext_bridge_js = ""
         if self.ext_mut_names:
             p_i = n.next_name("i")
             p_v = n.next_name("v")
-            g_cases = "".join(f"case {idx}:return {nm};" for idx, nm in enumerate(self.ext_mut_names))
-            s_cases = "".join(f"case {idx}:return({nm}={p_v});" for idx, nm in enumerate(self.ext_mut_names))
+            g_cases = "".join(f"case {self._format_case_expr(idx)}:return {nm};" for idx, nm in enumerate(self.ext_mut_names))
+            s_cases = "".join(f"case {self._format_case_expr(idx)}:return({nm}={p_v});" for idx, nm in enumerate(self.ext_mut_names))
             ext_bridge_js = (
                 f"function {ext_get_fn}({p_i}){{switch({p_i}){{{g_cases}}}}}"
                 f"function {ext_set_fn}({p_i},{p_v}){{switch({p_i}){{{s_cases}}}}}"
             )
 
-        d_fid = n.next_name("f")
-        d_ip = n.next_name("p")
-        d_off = n.next_name("o")
-        d_len = n.next_name("l")
-        d_hot = n.next_name("h")
-        d_st = n.next_name("s")
-        d_arr = n.next_name("a")
-        d_j = n.next_name("j")
-        d_out = n.next_name("u")
-        d_cached = n.next_name("c")
+        v_be = n.next_name("be")
+        v_se = n.next_name("se")
+        v_me = n.next_name("me")
+        v_bd = n.next_name("bd")
+        v_pr = n.next_name("pr")
+        v_dv = n.next_name("dv")
+        v_rs = n.next_name("rs")
+        v_ps = n.next_name("ps")
+        v_mk = n.next_name("mk")
+        v_mu = n.next_name("mu")
+        v_cp = n.next_name("cp")
+        v_ls = n.next_name("ls")
+        v_dp = n.next_name("dp")
+        v_ki = n.next_name("ki")
+        v_kp = n.next_name("kp")
 
-        hot_mask_salt = self.rng.randint(0x1357, 0x7FFF)
+        mk_ei = self.rng.randint(0x15, 0xEA)
+        eint_js = f"{s.fcc_fn}({','.join(f'{hex(ord(c) ^ mk_ei)}^{hex(mk_ei)}' for c in 'E_INTEGRITY')})"
+
+        pk_xor_js = ""
+        if self.pack_key is not None:
+            pk_xor_js = (
+                f"const {v_ps}={self.pk_derive_fn_name}({self.part_idx});"
+                f"for(let {v_ki}=0;{v_ki}<32;{v_ki}++){v_rs}[{v_ki}]^={v_ps}[{v_ki}];"
+                f"{v_ps}.fill(0);"
+            )
+
+        hot_init_js = ""
+        hot_decl_extra = ""
+        if self.hot_str_slot_count > 0:
+            hot_decl_extra = (
+                f",{hot_cac_var}=new {s.arr_ctor}(32),{hot_tag_var}=new {s.i32_ctor}(32),"
+                f"{hot_seed_var}=0,{hot_mult_var}=0"
+            )
+            hot_init_js = (
+                f"{hot_tag_var}.fill(-1);"
+                f"{hot_seed_var}=(({v_ls}[16]|({v_ls}[17]<<8)|({v_ls}[18]<<16)|({v_ls}[19]<<24))|1)>>>0;"
+                f"{hot_mult_var}=(({v_ls}[20]|({v_ls}[21]<<8)|({v_ls}[22]<<16)|({v_ls}[23]<<24))|1)>>>0;"
+            )
+
+        intr_init_js = self._build_intrinsic_init_js(str_var, lstr_k4_var, intr_var, std_var)
+        meta_u16_len = len(self.compiled_fns) * 4
+
+        unseal_body_js = (
+            f"const {v_be}={s.b64_dec_fn}(\"{enc_bc_b64}\",\"{bc_alpha}\"),"
+            f"{v_se}={s.b64_dec_fn}(\"{enc_str_b64}\",\"{str_alpha}\"),"
+            f"{v_me}={s.b64_dec_fn}(\"{enc_meta_b64}\",\"{meta_alpha}\");"
+            f"{ig_setup_js}{ab_setup_js}"
+            f"const {v_bd}={s.sha256_fn}({v_be}),{v_pr}=new {s.u8_ctor}(48),{v_dv}=new {s.dv_ctor}({v_pr}.buffer);"
+            f"{v_pr}.set({v_bd},0);{v_bd}.fill(0);"
+            f"{v_dv}.setUint32(32,{v_ig}>>>0,!0);"
+            f"{v_dv}.setUint32(36,{s.struct_sig_var}>>>0,!0);"
+            f"{v_dv}.setUint32(40,{v_ab}>>>0,!0);"
+            f"{v_dv}.setUint32(44,{split_const_js(self.rng, self.part_domain_u32)},!0);"
+            f"const {v_rs}={s.sha256_fn}({v_pr});{v_pr}.fill(0);"
+            f"{pk_xor_js}"
+            f"const {v_mk}={s.b64_dec_fn}(\"{blinded_master_b64}\",\"{blind_alpha}\");"
+            f"for(let {v_ki}=0;{v_ki}<32;{v_ki}++){v_mk}[{v_ki}]^={v_rs}[{v_ki}];"
+            f"{v_rs}.fill(0);"
+            f"{bc_var}={s.auth_dec_fn}({s.hkdf_fn}({v_mk},\"{self.dom_tag}:be\"),{s.hkdf_fn}({v_mk},\"{self.dom_tag}:bm\"),\"{dom_bc}\",{v_be},{eint_js});"
+            f"{str_var}={s.auth_dec_fn}({s.hkdf_fn}({v_mk},\"{self.dom_tag}:se\"),{s.hkdf_fn}({v_mk},\"{self.dom_tag}:sm\"),\"{dom_str}\",{v_se},{eint_js});"
+            f"const {v_mu}={s.auth_dec_fn}({s.hkdf_fn}({v_mk},\"{self.dom_tag}:me\"),{s.hkdf_fn}({v_mk},\"{self.dom_tag}:mm\"),\"{dom_meta}\",{v_me},{eint_js});"
+            f"{v_be}.fill(0);{v_se}.fill(0);{v_me}.fill(0);"
+            f"for(let {v_ki}=0;{v_ki}<{meta_u16_len};{v_ki}++){{const {v_kp}={v_ki}<<1;{meta_var}[{v_ki}]={v_mu}[{v_kp}]|({v_mu}[{v_kp}+1]<<8);}}"
+            f"{v_mu}.fill(0);"
+            f"const {v_cp}={s.hkdf_fn}({v_mk},\"{self.dom_tag}:cp\"),"
+            f"{v_ls}={s.hkdf_fn}({v_mk},\"{self.dom_tag}:ls\"),"
+            f"{v_dp}={s.hkdf_fn}({v_mk},\"{self.dom_tag}:dp\");"
+            f"{v_mk}.fill(0);"
+            f"for(let {v_ki}=0;{v_ki}<4;{v_ki}++){{const {v_kp}={v_ki}<<2;"
+            f"{cap_k4_var}[{v_ki}]=({v_cp}[{v_kp}]|({v_cp}[{v_kp}+1]<<8)|({v_cp}[{v_kp}+2]<<16)|({v_cp}[{v_kp}+3]<<24))>>>0;"
+            f"{peer_k4_var}[{v_ki}]=({v_cp}[16+{v_kp}]|({v_cp}[17+{v_kp}]<<8)|({v_cp}[18+{v_kp}]<<16)|({v_cp}[19+{v_kp}]<<24))>>>0;"
+            f"{lstr_k4_var}[{v_ki}]=({v_ls}[{v_kp}]|({v_ls}[{v_kp}+1]<<8)|({v_ls}[{v_kp}+2]<<16)|({v_ls}[{v_kp}+3]<<24))>>>0;}}"
+            f"{disp_byte_var}={v_dp}[0];"
+            f"{wire_pad_var}=({v_dp}[4]|({v_dp}[5]<<8)|({v_dp}[6]<<16)|({v_dp}[7]<<24))>>>0;"
+            f"{hot_init_js}"
+            f"{v_cp}.fill(0);{v_ls}.fill(0);{v_dp}.fill(0);"
+            f"{intr_init_js}"
+            f"{unlocked_flag}=!0;"
+        )
+
+        fn_count = len(self.compiled_fns)
+        m_pc = self.meta_perm[0]
+        m_rg = self.meta_perm[1]
+        m_rk = self.meta_perm[2]
+        m_mac = self.meta_perm[3]
+
+        def _part_mstr(code: str) -> str:
+            mk = self.rng.randint(0x17, 0xE7)
+            return f"{s.fcc_fn}({','.join(f'{hex(ord(ch) ^ mk)}^{hex(mk)}' for ch in code)})"
+
+        sb_b = n.next_name("sb")
+        sb_r = n.next_name("sr")
+        sb_p = n.next_name("sp")
+        step_b_js = (
+            f"const {step_b_fn}=({sb_b},{sb_r},{sb_p})=>{{"
+            f"{self.byte_circuit.emit_decode_statements_js(sb_b, sb_r, sb_p)}"
+            f"{self.rk_stepper.emit_step_js(sb_r, sb_b, sb_p)}"
+            f"return({sb_r}<<8)|{sb_b};}}"
+        )
+
+        d_off = n.next_name("do")
+        d_len = n.next_name("dl")
+        d_non = n.next_name("dn")
+        d_hot = n.next_name("dh")
+        d_sg = n.next_name("dg")
+        d_tw = n.next_name("dt")
+        d_arr = n.next_name("da")
+        d_bk = n.next_name("db")
+        d_ps = n.next_name("dp")
+        d_lm = n.next_name("dm")
+        d_j = n.next_name("dj")
+        d_out = n.next_name("du")
+        d_sl = n.next_name("ds")
+        d_cac = n.next_name("dc")
+
         hot_lookup_js = ""
         hot_store_js = ""
         if self.hot_str_slot_count > 0:
             hot_lookup_js = (
-                f"if({d_hot}>=0){{const {d_cached}={hot_cac_var}[{d_hot}];"
-                f"if({d_cached}!==void 0){{let {d_out}=\"\";"
-                f"for(let {d_j}=0;{d_j}<{d_cached}.length;{d_j}++){d_out}+=String.fromCharCode({d_cached}[{d_j}]^{hot_xor_var});"
+                f"if({d_hot}>=0){{const {d_sl}={d_hot}&31;"
+                f"if({hot_tag_var}[{d_sl}]==={d_hot}){{const {d_cac}={hot_cac_var}[{d_sl}];let {d_out}=\"\";"
+                f"for(let {d_j}=0;{d_j}<{d_cac}.length;{d_j}++)"
+                f"{d_out}+={s.fcc_fn}({d_cac}[{d_j}]^((({s.imul_fn}({hot_seed_var}^{d_hot},{hot_mult_var})+{s.imul_fn}({d_j}+1,{hot_mult_var}))>>>16)&65535));"
                 f"return {d_out};}}}}"
             )
             hot_store_js = (
-                f"if({d_hot}>=0){{const {d_cached}=new Uint16Array({d_out}.length);"
-                f"for(let {d_j}=0;{d_j}<{d_out}.length;{d_j}++){d_cached}[{d_j}]={d_out}.charCodeAt({d_j})^{hot_xor_var};"
-                f"{hot_cac_var}[{d_hot}]={d_cached};}}"
+                f"if({d_hot}>=0){{const {d_sl}={d_hot}&31;"
+                f"if({hot_cac_var}[{d_sl}]){hot_cac_var}[{d_sl}].fill(0);"
+                f"const {d_cac}=new {s.u16_ctor}({d_out}.length);"
+                f"for(let {d_j}=0;{d_j}<{d_out}.length;{d_j}++)"
+                f"{d_cac}[{d_j}]=({d_out}.charCodeAt({d_j})^((({s.imul_fn}({hot_seed_var}^{d_hot},{hot_mult_var})+{s.imul_fn}({d_j}+1,{hot_mult_var}))>>>16)&65535))&65535;"
+                f"{hot_cac_var}[{d_sl}]={d_cac};{hot_tag_var}[{d_sl}]={d_hot};}}"
             )
 
-        str_fn_js = (
-            f"function {dec_str_fn}({d_fid},{d_ip},{d_off},{d_len},{d_hot}){{"
+        g_obj = n.next_name("go")
+        g_off = n.next_name("gf")
+        g_len = n.next_name("gl")
+        g_non = n.next_name("gn")
+        g_sg = n.next_name("gs")
+        nmask = hex(self.str_nonce_mask16 ^ self.sg_target16)
+
+        part_str_js = (
+            f"{dec_str_fn}=({d_off},{d_len},{d_non},{d_hot},{d_sg})=>{{"
             f"{hot_lookup_js}"
-            f"let {d_st}=((Math.imul({d_fid}^{split_const_js(self.rng, self.str_c1)},{split_const_js(self.rng, self.str_m1)})>>>0)^"
-            f"(Math.imul({d_ip}^{split_const_js(self.rng, self.str_c2)},{split_const_js(self.rng, self.str_m2)})>>>0)^{mkey_var})>>>0;"
-            f"const {d_arr}=new Uint8Array({d_len});"
-            f"for(let {d_j}=0;{d_j}<{d_len};{d_j}++){{"
-            f"{d_st}=(Math.imul({d_st},{split_const_js(self.rng, self.str_lcg_a)})+{split_const_js(self.rng, self.str_lcg_c)})>>>0;"
-            f"{d_arr}[{d_j}]=({str_var}[{d_off}+{d_j}]^((({d_st}>>>{self.str_shift})^({d_j}*{self.str_stride}))&255))&255;}}"
-            f"let {d_out}=\"\";"
-            f"if({d_arr}[0]===0){{for(let {d_j}=1;{d_j}<{d_len};{d_j}++){d_out}+=String.fromCharCode({d_arr}[{d_j}]);}}"
-            f"else{{for(let {d_j}=1;{d_j}<{d_len};{d_j}+=2){d_out}+=String.fromCharCode({d_arr}[{d_j}]|({d_arr}[{d_j}+1]<<8));}}"
+            f"const {d_tw}=(((({d_non}^{d_sg}^{nmask})&65535)<<16)|({d_len}&65535))>>>0,"
+            f"{d_arr}=new {s.u8_ctor}({d_len});"
+            f"for(let {d_bk}=0,{d_ps}=0;{d_ps}<{d_len};{d_bk}++){{"
+            f"{s.prf4_fn}({lstr_k4_var},{d_tw},{d_bk},{d4_var});"
+            f"const {d_lm}={d_len}-{d_ps}<16?{d_len}-{d_ps}:16;"
+            f"for(let {d_j}=0;{d_j}<{d_lm};{d_j}++)"
+            f"{d_arr}[{d_ps}+{d_j}]=({str_var}[{d_off}+{d_ps}+{d_j}]^(({d4_var}[{d_j}>>>2]>>>(({d_j}&3)<<3))&255))&255;"
+            f"{d_ps}+={d_lm};}}"
+            f"{d4_var}.fill(0);let {d_out}=\"\";"
+            f"if({d_arr}[0]===0){{for(let {d_j}=1;{d_j}<{d_len};{d_j}++){d_out}+={s.fcc_fn}({d_arr}[{d_j}]);}}"
+            f"else{{for(let {d_j}=1;{d_j}<{d_len};{d_j}+=2){d_out}+={s.fcc_fn}({d_arr}[{d_j}]|({d_arr}[{d_j}+1]<<8));}}"
+            f"{d_arr}.fill(0);"
             f"{hot_store_js}"
-            f"return {d_out};}}"
+            f"return {d_out};}},"
+            f"{get_prop_fn}=({g_obj},{g_off},{g_len},{g_non},{g_sg})=>{g_obj}[{dec_str_fn}({g_off},{g_len},{g_non},-1,{g_sg})]"
         )
 
-        lazy_unlock_call = f"if(!{unlocked_flag}){unlock_fn}();" if self.pack_key is not None else ""
-
-        sync_vm_js = self._emit_vm_interpreter_js(
-            fn_name=self.vm_exec_sync_name,
-            is_async=False,
-            bc_var=bc_var,
-            consts_var=consts_var,
-            roots_var=roots_var,
-            meta_var=meta_var,
-            mkey_var=mkey_var,
-            dec_str_fn=dec_str_fn,
-            ext_get_fn=ext_get_fn,
-            ext_set_fn=ext_set_fn,
-            lazy_unlock_call=lazy_unlock_call,
+        mu_cap = n.next_name("mc")
+        mu_sg = n.next_name("ms")
+        mu_cu = n.next_name("mu")
+        mu_uc = n.next_name("mx")
+        mu_fid = n.next_name("mf")
+        mu_ct = n.next_name("mt")
+        mu_mb = n.next_name("mm")
+        ecap_part_js = _part_mstr("E_CAP")
+        meta_unlock_js = (
+            f"{meta_unlock_fn}=({mu_cap},{mu_sg})=>{{"
+            f"if(typeof {mu_cap}!==typeof 0){s.fault_fn}({ecap_part_js});"
+            f"const {mu_cu}={mu_cap}>>>0;if({mu_cap}!=={mu_cu}){s.fault_fn}({ecap_part_js});"
+            f"const {mu_uc}=(({mu_cu}^{wire_pad_var})>>>0),{mu_fid}={mu_uc}&65535;"
+            f"if({mu_fid}>={fn_count}){s.fault_fn}({ecap_part_js});"
+            f"if({cap_ok_var}[{mu_fid}]&&{cap_seen_var}[{mu_fid}]==={mu_cu})return {mu_fid};"
+            f"const {mu_ct}={mu_uc}>>>16,{mu_mb}={mu_fid}<<2;"
+            f"{s.prf4_fn}({cap_k4_var},((({mu_ct}<<16)|{mu_fid})>>>0),(({mu_sg}^{hex(self.cap_tweak_salt)})>>>0),{m4_var});"
+            f"if({meta_var}[{mu_mb}+{m_mac}]!==((({m4_var}[1]>>>16)^({m4_var}[2]&65535))&65535)){{{m4_var}.fill(0);{s.fault_fn}({ecap_part_js});}}"
+            f"{ubp_var}[{mu_fid}]=({meta_var}[{mu_mb}+{m_pc}]^({m4_var}[0]&65535))&65535;"
+            f"{urg_var}[{mu_fid}]=({meta_var}[{mu_mb}+{m_rg}]^({m4_var}[0]>>>16))&65535;"
+            f"{urk_var}[{mu_fid}]=({meta_var}[{mu_mb}+{m_rk}]^({m4_var}[1]&65535))&65535;"
+            f"{m4_var}.fill(0);{cap_seen_var}[{mu_fid}]={mu_cu};{cap_ok_var}[{mu_fid}]=1;return {mu_fid};}};"
         )
-        async_vm_js = ""
-        if self.has_async_vm_fn:
-            async_vm_js = self._emit_vm_interpreter_js(
-                fn_name=self.vm_exec_async_name,
-                is_async=True,
-                bc_var=bc_var,
-                consts_var=consts_var,
-                roots_var=roots_var,
-                meta_var=meta_var,
-                mkey_var=mkey_var,
-                dec_str_fn=dec_str_fn,
-                ext_get_fn=ext_get_fn,
-                ext_set_fn=ext_set_fn,
-                lazy_unlock_call=lazy_unlock_call,
+
+        mc_cp = n.next_name("cc")
+        mc_ev = n.next_name("ce")
+        mc_th = n.next_name("ct")
+        mc_fl = n.next_name("cf")
+        mc_ag = n.next_name("ca")
+        mc_fn = n.next_name("cn")
+        mc_async_branch = (
+            f"if({mc_fl}&2)return({mc_fl}&1)?((...{mc_ag})=>{self.vm_exec_async_name}({mc_cp},{mc_th},{mc_ag},{mc_ev}))"
+            f":(function(...{mc_ag}){{return {self.vm_exec_async_name}({mc_cp},this,{mc_ag},{mc_ev});}});"
+            if self.has_async_vm_fn else ""
+        )
+        mk_clos_js = (
+            f"function {mk_clos_fn}({mc_cp},{mc_ev},{mc_th},{mc_fl}){{"
+            f"{mc_async_branch}"
+            f"const {mc_fn}=({mc_fl}&1)?((...{mc_ag})=>{self.vm_exec_sync_name}({mc_cp},{mc_th},{mc_ag},{mc_ev}))"
+            f":(function(...{mc_ag}){{return {self.vm_exec_sync_name}({mc_cp},this,{mc_ag},{mc_ev});}});"
+            f"{s.wm_set_fn}({clos_wm_var},{mc_fn},[{mc_cp},{mc_ev},{mc_th},{mc_fl}&1,-1]);return {mc_fn};}}"
+        )
+
+        mk_peer_js = ""
+        if self.uses_peer_closure:
+            mp_sl = n.next_name("ps")
+            mp_cp = n.next_name("pc")
+            mp_ag = n.next_name("pa")
+            mp_fn = n.next_name("pf")
+            mk_peer_js = (
+                f"function {mk_peer_fn}({mp_sl},{mp_cp}){{"
+                f"const {mp_fn}=function(...{mp_ag}){{return {peers_var}[{mp_sl}]({mp_cp},this,{mp_ag},null);}};"
+                f"if({peers_var}[{mp_sl}]==={self.vm_exec_sync_name}){s.wm_set_fn}({clos_wm_var},{mp_fn},[{mp_cp},null,void 0,0,-1]);"
+                f"return {mp_fn};}}"
             )
 
-        def _masked_str_js(s: str) -> str:
-            mk = self.rng.randint(0x13, 0xEF)
-            arr = ",".join(hex(ord(ch) ^ mk) for ch in s)
-            p_ch = n.next_name("mc")
-            return f"[{arr}].map({p_ch}=>String.fromCharCode({p_ch}^{hex(mk)})).join(\"\")"
-
-        v_ch = n.next_name("ch")
-        v_ci = n.next_name("ci")
-        v_ab = n.next_name("ab")
-        v_ts = n.next_name("ts")
-        v_hk = n.next_name("hk")
-        v_pr = n.next_name("pr")
-        v_nt = n.next_name("nt")
-
-        all_sync_vms = list(peer_sync_vm_names) if peer_sync_vm_names else [self.vm_exec_sync_name]
-        ts_join_expr = "+".join(f"Function.prototype.toString.call({vm_nm})" for vm_nm in all_sync_vms)
-
-        if self.anti_beautify:
-            ab_setup_js = (
-                f"const {v_ts}={ts_join_expr},"
-                f"{v_ab}=Math.imul((({v_ts}.length>>>8)!==0)&((({v_ts}.indexOf(\"\\n\")+1)|({v_ts}.indexOf(\"\\r\")+1))!==0),"
-                f"{split_const_js(self.rng, self.ab_mult)})>>>0;"
-            )
-        else:
-            ab_setup_js = f"const {v_ab}=0;"
-
-        proto_expr = _masked_str_js("prototype")
-        native_expr = _masked_str_js("native")
-        hk_setup_js = (
-            f"const {v_pr}={proto_expr},{v_nt}={native_expr},"
-            f"{v_hk}=Math.imul((((String.fromCharCode.length^1)|(Math.imul.length^2)|"
-            f"(Function.prototype.call.length^1)|(Array.prototype.push.length^1)|"
-            f"({v_pr} in String.fromCharCode)|({v_pr} in Math.imul)|"
-            f"({v_pr} in Function.prototype.call)|({v_pr} in Array.prototype.push)|"
-            f"(Function.prototype.toString.call(String.fromCharCode).indexOf({v_nt})<0)|"
-            f"(Function.prototype.toString.call(Math.imul).indexOf({v_nt})<0))!==0)&1,"
-            f"{split_const_js(self.rng, self.hk_mult)})>>>0;"
+        ev_p = ephem_vars
+        wk_i = n.next_name("wk")
+        ephem_decls_js = (
+            f",{ev_p['p_ops']}=0,{ev_p['p_icon']}=!1,{ev_p['rpsp']}=0,{ev_p['spsp']}=0,"
+            f"{ev_p['p_ic_pc']}=null,{ev_p['p_ic_rk']}=null,{ev_p['p_ic_op']}=null,"
+            f"{ev_p['p_ic_np']}=null,{ev_p['p_ic_nr']}=null,"
+            f"{ev_p['p_ic_a0']}=null,{ev_p['p_ic_a1']}=null,{ev_p['p_ic_a2']}=null,{ev_p['p_ic_a3']}=null,"
+            f"{ev_p['p_is_off']}=null,{ev_p['p_is_val']}=null"
         )
-        ig_setup_js, v_ig = build_ident_keybind_js(
-            self.rng,
-            n,
-            [self.vm_exec_sync_name, dec_str_fn],
-            num_sentinel_props=3,
+        wipe_hook_reg_js = (
+            f"{s.wipe_hooks_var}[{s.wipe_hooks_var}.length]=()=>{{"
+            f"{ev_p['p_ops']}=0;"
+            f"if({ev_p['rpsp']}){{{ev_p['rpool']}.length=0;{ev_p['rpsp']}=0;}}"
+            f"if({ev_p['spsp']}){{{ev_p['spool']}.length=0;{ev_p['spsp']}=0;}}"
+            f"{f8_var}.fill(0);"
+            f"if({ev_p['p_icon']}){{"
+            f"{ev_p['p_ic_pc']}.fill(0);{ev_p['p_ic_rk']}.fill(0);{ev_p['p_ic_op']}.fill(0);"
+            f"{ev_p['p_ic_np']}.fill(0);{ev_p['p_ic_nr']}.fill(0);"
+            f"{ev_p['p_ic_a0']}.fill(0);{ev_p['p_ic_a1']}.fill(0);{ev_p['p_ic_a2']}.fill(0);{ev_p['p_ic_a3']}.fill(0);"
+            f"for(let {wk_i}=0;{wk_i}<128;{wk_i}++){ev_p['p_is_val']}[{wk_i}]=void 0;"
+            f"{ev_p['p_is_off']}.fill(0);"
+            f"{ev_p['p_ic_pc']}={ev_p['p_ic_rk']}={ev_p['p_ic_op']}={ev_p['p_ic_np']}={ev_p['p_ic_nr']}="
+            f"{ev_p['p_ic_a0']}={ev_p['p_ic_a1']}={ev_p['p_ic_a2']}={ev_p['p_ic_a3']}={ev_p['p_is_off']}={ev_p['p_is_val']}=null;"
+            f"{ev_p['p_icon']}=!1;}}}};"
         )
 
-        masked_base_master = (self.base_master_key ^ kw2) & 0xFFFFFFFF
+        meta_unlock_no_semi = meta_unlock_js[:-1]
+        state_decls_js = (
+            f"let {bc_var},{str_var},{wire_pad_var}=0,{disp_byte_var}=0,{unlocked_flag}=!1{hot_decl_extra}{ephem_decls_js};"
+            f"const {meta_var}=new {s.u16_ctor}({meta_u16_len}),{cap_k4_var}=new {s.u32_ctor}(4),"
+            f"{peer_k4_var}=new {s.u32_ctor}(4),{lstr_k4_var}=new {s.u32_ctor}(4),"
+            f"{f8_var}=new {s.u8_ctor}(8),{fd_var}=new {s.dv_ctor}({f8_var}.buffer),"
+            f"{m4_var}=new {s.u32_ctor}(4),{d4_var}=new {s.u32_ctor}(4),"
+            f"{cap_ok_var}=new {s.u8_ctor}({fn_count}),{cap_seen_var}=new {s.u32_ctor}({fn_count}),"
+            f"{ubp_var}=new {s.u16_ctor}({fn_count}),{urg_var}=new {s.u16_ctor}({fn_count}),{urk_var}=new {s.u16_ctor}({fn_count}),"
+            f"{sg_cnt_var}=new {s.u32_ctor}(2),{clos_wm_var}=new {s.wmap_ctor}(),"
+            f"{ev_p['rpool']}=[],{ev_p['spool']}=[],{ev_p['earg']}=[],"
+            f"{intr_var}=[],{std_var}=[],{sg_var}=[{sg_js_elems}];"
+            f"{step_b_js},{part_str_js},{meta_unlock_no_semi};"
+            f"{mk_clos_js}{mk_peer_js}"
+            f"{wipe_hook_reg_js}"
+        )
 
+        stmts: List[ast.Node] = [roots_decl]
+        stmts.extend(aux_decls)
+        stmts.extend(sync_vm_nodes)
+        stmts.extend(async_vm_nodes)
         if self.pack_key is None:
-            bc_dec_js = bc_cipher.build_decryptor_js(bc_var, enc_bc, ext_key_word_expr=None, declare_let=True)
-            str_dec_js = str_cipher.build_decryptor_js(str_var, enc_str, ext_key_word_expr=None, declare_let=True)
-            hot_decl_js = (
-                f"const {hot_cac_var}=[],{hot_xor_var}=({mkey_var}&32767)^{hex(hot_mask_salt)};"
-                if self.hot_str_slot_count > 0 else ""
-            )
-            init_js = (
-                f"let {mkey_var}=0;"
-                f"{{{ig_setup_js}let {v_ch}={split_const_js(self.rng, self.chk_basis)};"
-                f"for(let {v_ci}=0;{v_ci}<{bc_var}.length;{v_ci}++)"
-                f"{v_ch}=Math.imul({v_ch}^{bc_var}[{v_ci}],{split_const_js(self.rng, self.chk_mult)})>>>0;"
-                f"{ab_setup_js}{hk_setup_js}"
-                f"{mkey_var}=({split_const_js(self.rng, masked_base_master)}^({v_ch}^{split_const_js(self.rng, expected_bc_hash)})^{v_ab}^{v_hk}^{v_ig})>>>0;}}"
-                f"{hot_decl_js}"
-                f"const {meta_var}=[{meta_entries_js}];"
-            )
-            stmts: List[ast.Node] = []
-            stmts.extend(parse_js(bc_dec_js + str_dec_js, "<l5_v3_dec>").body)
-            stmts.append(consts_decl)
-            stmts.append(roots_decl)
-            stmts.extend(parse_js(sync_vm_js + async_vm_js + init_js + ext_bridge_js + str_fn_js, "<l5_v3_core>").body)
-            return stmts
-
-        kw_arr = n.next_name("kw")
-        v_raw_k = n.next_name("rk")
-        prop_expr = _masked_str_js(self.key_prop)
-        gk_expr = _masked_str_js("__CO_KEY")
-        world_lookup_js = ""
-        if self.mc_server_ns_ident is not None:
-            w_expr = _masked_str_js("world")
-            gdp_expr = _masked_str_js("getDynamicProperty")
-            world_lookup_js = (
-                f"if(!{v_raw_k}){{try{{{v_raw_k}={self.mc_server_ns_ident}[{w_expr}]?.[{gdp_expr}]?.({prop_expr});}}catch{{}}}}"
-            )
-
-        kdf_js = emit_pack_key_kdf_js(
-            names=n,
-            rng=self.rng,
-            out_words_var=kw_arr,
-            key_expr_js=f"{v_raw_k}??\"\"",
-            salt_u32=self.pk_salt,
-            mix_m1=self.pk_m1,
-            mix_m2=self.pk_m2,
-        )
-        bc_dec_lazy = bc_cipher.build_decryptor_js(bc_var, enc_bc, ext_key_word_expr=f"{kw_arr}[0]", declare_let=False)
-        str_dec_lazy = str_cipher.build_decryptor_js(str_var, enc_str, ext_key_word_expr=f"{kw_arr}[1]", declare_let=False)
-
-        hot_vars_decl = f", {hot_cac_var}=[], {hot_xor_var}=0" if self.hot_str_slot_count > 0 else ""
-        hot_vars_init = f"{hot_xor_var}=({mkey_var}&32767)^{hex(hot_mask_salt)};" if self.hot_str_slot_count > 0 else ""
-
-        lazy_init_js = (
-            f"let {bc_var},{str_var},{mkey_var}=0,{unlocked_flag}=!1{hot_vars_decl};"
-            f"const {meta_var}=[{meta_entries_js}];"
-            f"function {unlock_fn}(){{"
-            f"let {v_raw_k}=globalThis[{gk_expr}];"
-            f"{world_lookup_js}"
-            f"if(!{v_raw_k})return;"
-            f"{kdf_js}"
-            f"{bc_dec_lazy}{str_dec_lazy}"
-            f"{ig_setup_js}"
-            f"let {v_ch}={split_const_js(self.rng, self.chk_basis)};"
-            f"for(let {v_ci}=0;{v_ci}<{bc_var}.length;{v_ci}++)"
-            f"{v_ch}=Math.imul({v_ch}^{bc_var}[{v_ci}],{split_const_js(self.rng, self.chk_mult)})>>>0;"
-            f"{ab_setup_js}{hk_setup_js}"
-            f"{mkey_var}=({split_const_js(self.rng, masked_base_master)}^{kw_arr}[2]^({v_ch}^{split_const_js(self.rng, expected_bc_hash)})^{v_ab}^{v_hk}^{v_ig})>>>0;"
-            f"{hot_vars_init}"
-            f"{unlocked_flag}=!0;"
-            f"}}"
-        )
-        stmts = [consts_decl, roots_decl]
-        stmts.extend(parse_js(sync_vm_js + async_vm_js + lazy_init_js + ext_bridge_js + str_fn_js, "<l5_v3_keylock>").body)
+            core_js = f"{state_decls_js}{{{unseal_body_js}}}{ext_bridge_js}"
+            stmts.extend(parse_js(core_js, "<l5_v6_core>").body)
+        else:
+            lazy_js = f"{state_decls_js}function {unlock_fn}(){{{unseal_body_js}}}{ext_bridge_js}"
+            stmts.extend(parse_js(lazy_js, "<l5_v6_keylock>").body)
         return stmts
 
     def _emit_vm_interpreter_js(
@@ -2370,36 +3233,114 @@ class Level5BytecodeVMCompiler:
         fn_name: str,
         is_async: bool,
         bc_var: str,
-        consts_var: str,
+        str_var: str,
         roots_var: str,
-        meta_var: str,
-        mkey_var: str,
+        wire_pad_var: str,
+        disp_byte_var: str,
+        intr_var: str,
+        std_var: str,
+        sg_var: str,
+        sg_cnt_var: str,
+        peers_var: str,
+        heap_var: str,
+        priv_heap_var: str,
+        peer_k4_var: str,
+        peer_memo_var: str,
+        f8_var: str,
+        fd_var: str,
+        ubp_var: str,
+        urg_var: str,
+        urk_var: str,
+        clos_wm_var: str,
+        ephem_vars: Dict[str, str],
+        step_b_fn: str,
         dec_str_fn: str,
+        get_prop_fn: str,
+        meta_unlock_fn: str,
+        mk_clos_fn: str,
+        mk_peer_fn: str,
         ext_get_fn: str,
         ext_set_fn: str,
         lazy_unlock_call: str,
     ) -> str:
         n = self.names
-        p_fid = n.next_name("f")
+        s = self.suite
+        ev_p = ephem_vars
+        p_cap = n.next_name("g")
         p_ths = n.next_name("t")
         p_arg = n.next_name("a")
         p_env = n.next_name("e")
 
-        v_mt = n.next_name("m")
+        p_fid = n.next_name("f")
+        v_ct = n.next_name("ct")
+        v_sg = n.next_name("sg")
+        v_ss = n.next_name("ss")
+        v_sh = n.next_name("sh")
+        v_si = n.next_name("si")
+        v_dm = n.next_name("dm")
         v_bp = n.next_name("b")
         v_pc = n.next_name("p")
         v_rk = n.next_name("q")
         v_rg = n.next_name("r")
-        v_ev = n.next_name("v")
+        v_rn = n.next_name("rn")
+        v_pev = n.next_name("pv")
+        v_lcf = n.next_name("lf")
+        v_lcd = n.next_name("ld")
         v_st = n.next_name("s")
+        v_sp = n.next_name("sp")
+        v_bsp = n.next_name("bs")
         v_tr = n.next_name("y")
+        v_tsp = n.next_name("tp")
+        v_btsp = n.next_name("bt")
+        v_cs = n.next_name("cs")
+        v_csp = n.next_name("cp")
+        v_hc = n.next_name("hc")
         v_op = n.next_name("o")
         v_er = n.next_name("z")
-        v_nb = n.next_name("nb")
-        v_nu = n.next_name("nu")
-        v_n3 = n.next_name("nw")
-        v_n4 = n.next_name("nl")
-        v_rw = n.next_name("nr")
+        v_t0 = n.next_name("i0")
+        v_t1 = n.next_name("i1")
+        v_t2 = n.next_name("i2")
+        v_t3 = n.next_name("i3")
+        v_ihit = n.next_name("ih")
+        v_isl = n.next_name("is")
+        v_ipc = n.next_name("ip")
+        v_irk = n.next_name("ir")
+        if is_async:
+            v_ops = n.next_name("oc")
+            v_icon = n.next_name("io")
+            v_ic_pc = n.next_name("cp")
+            v_ic_rk = n.next_name("cr")
+            v_ic_op = n.next_name("co")
+            v_ic_np = n.next_name("cn")
+            v_ic_nr = n.next_name("ck")
+            v_ic_a0 = n.next_name("c0")
+            v_ic_a1 = n.next_name("c1")
+            v_ic_a2 = n.next_name("c2")
+            v_ic_a3 = n.next_name("c3")
+            v_is_off = ""
+            v_is_val = ""
+            ic_size = 2048
+            ic_mask = 2047
+        else:
+            v_ops = ev_p["p_ops"]
+            v_icon = ev_p["p_icon"]
+            v_ic_pc = ev_p["p_ic_pc"]
+            v_ic_rk = ev_p["p_ic_rk"]
+            v_ic_op = ev_p["p_ic_op"]
+            v_ic_np = ev_p["p_ic_np"]
+            v_ic_nr = ev_p["p_ic_nr"]
+            v_ic_a0 = ev_p["p_ic_a0"]
+            v_ic_a1 = ev_p["p_ic_a1"]
+            v_ic_a2 = ev_p["p_ic_a2"]
+            v_ic_a3 = ev_p["p_ic_a3"]
+            v_is_off = ev_p["p_is_off"]
+            v_is_val = ev_p["p_is_val"]
+            ic_size = 8192
+            ic_mask = 8191
+        v_a0 = n.next_name("a0")
+        v_a1 = n.next_name("a1")
+        v_a2 = n.next_name("a2")
+        v_a3 = n.next_name("a3")
         v_x = n.next_name("x")
         v_y = n.next_name("w")
         v_k = n.next_name("k")
@@ -2407,26 +3348,12 @@ class Level5BytecodeVMCompiler:
         v_d = n.next_name("d")
         v_u = n.next_name("u")
 
-        nb_js = (
-            f"const {v_nb}=()=>{{let {v_x}={bc_var}[{v_pc}];"
-            f"{self.byte_circuit.emit_decode_statements_js(v_x, v_rk, v_pc)}"
-            f"{self.rk_stepper.emit_step_js(v_rk, v_x, v_pc)}"
-            f"{v_pc}++;return {v_x};}};"
-        )
-        if self.little_endian:
-            readers_js = (
-                f"const {v_nu}=()=>{{const {v_x}={v_nb}();return {v_x}|({v_nb}()<<8);}};"
-                f"const {v_n3}=()=>{{const {v_x}={v_nb}(),{v_y}={v_nb}();return {v_x}|({v_y}<<8)|({v_nb}()<<16);}};"
-                f"const {v_n4}=()=>{{const {v_x}={v_nb}(),{v_y}={v_nb}(),{v_k}={v_nb}();return({v_x}|({v_y}<<8)|({v_k}<<16)|({v_nb}()<<24))|0;}};"
-                f"const {v_rw}=()=>{{const {v_x}={bc_var}[{v_pc}]|({bc_var}[{v_pc}+1]<<8);{v_pc}+=2;return {v_x};}};"
-            )
-        else:
-            readers_js = (
-                f"const {v_nu}=()=>{{const {v_x}={v_nb}();return({v_x}<<8)|{v_nb}();}};"
-                f"const {v_n3}=()=>{{const {v_x}={v_nb}(),{v_y}={v_nb}();return({v_x}<<16)|({v_y}<<8)|{v_nb}();}};"
-                f"const {v_n4}=()=>{{const {v_x}={v_nb}(),{v_y}={v_nb}(),{v_k}={v_nb}();return(({v_x}<<24)|({v_y}<<16)|({v_k}<<8)|{v_nb}())|0;}};"
-                f"const {v_rw}=()=>{{const {v_x}=({bc_var}[{v_pc}]<<8)|{bc_var}[{v_pc}+1];{v_pc}+=2;return {v_x};}};"
-            )
+        def _err_str_js(code: str) -> str:
+            mk = self.rng.randint(0x17, 0xE7)
+            return f"{s.fcc_fn}({','.join(f'{hex(ord(ch) ^ mk)}^{hex(mk)}' for ch in code)})"
+
+        e_int_js = _err_str_js("E_INTEGRITY")
+        e_bc_js = _err_str_js("E_BC")
 
         env_rg = self.env_perm[0]
         env_par = self.env_perm[1]
@@ -2435,11 +3362,33 @@ class Level5BytecodeVMCompiler:
         try_rk = self.try_perm[2]
 
         vnames = {
+            "is_async": is_async,
+            "bc_var": bc_var, "e_bc_js": e_bc_js,
             "p_fid": p_fid, "p_ths": p_ths, "p_arg": p_arg, "p_env": p_env,
-            "bp": v_bp, "pc": v_pc, "rk": v_rk, "rg": v_rg, "ev": v_ev,
-            "st": v_st, "tr": v_tr, "nb": v_nb, "nu": v_nu, "n3": v_n3, "n4": v_n4, "rw": v_rw,
+            "ct": v_ct, "sg": v_sg, "op": v_op,
+            "bp": v_bp, "pc": v_pc, "rk": v_rk, "rg": v_rg, "rn": v_rn,
+            "pev": v_pev, "lcf": v_lcf, "lcd": v_lcd,
+            "rpool": ev_p["rpool"], "rpsp": ev_p["rpsp"], "earg": ev_p["earg"],
+            "st": v_st, "sp": v_sp, "bsp": v_bsp,
+            "tr": v_tr, "tsp": v_tsp, "btsp": v_btsp,
+            "cs": v_cs, "csp": v_csp, "hc": v_hc,
+            "t0": v_t0, "t1": v_t1, "t2": v_t2, "t3": v_t3,
+            "icon": v_icon, "ihit": v_ihit, "isl": v_isl, "ipc": v_ipc, "irk": v_irk,
+            "ic_pc": v_ic_pc, "ic_rk": v_ic_rk, "ic_op": v_ic_op, "ic_np": v_ic_np, "ic_nr": v_ic_nr,
+            "ic_a0": v_ic_a0, "ic_a1": v_ic_a1, "ic_a2": v_ic_a2, "ic_a3": v_ic_a3,
+            "is_off": v_is_off, "is_val": v_is_val,
+            "a0": v_a0, "a1": v_a1, "a2": v_a2, "a3": v_a3,
+            "f8": f8_var, "fd": fd_var,
+            "ubp": ubp_var, "urg": urg_var, "urk": urk_var,
+            "wire_pad": wire_pad_var,
+            "clos_wm": clos_wm_var, "step_b": step_b_fn,
+            "meta_unlock": meta_unlock_fn,
+            "mk_clos": mk_clos_fn, "mk_peer": mk_peer_fn,
             "x": v_x, "y": v_y, "k": v_k, "c": v_c, "d": v_d, "u": v_u,
-            "consts": consts_var, "roots": roots_var, "dec_str": dec_str_fn,
+            "roots": roots_var, "intr": intr_var, "std": std_var,
+            "peers": peers_var, "peer_k4": peer_k4_var, "peer_memo": peer_memo_var,
+            "heap": heap_var, "priv_heap": priv_heap_var,
+            "dec_str": dec_str_fn, "get_prop_str": get_prop_fn,
             "ext_get": ext_get_fn, "ext_set": ext_set_fn,
             "env_rg": str(env_rg), "env_par": str(env_par),
             "try_pc": str(try_pc), "try_sp": str(try_sp), "try_rk": str(try_rk),
@@ -2449,358 +3398,746 @@ class Level5BytecodeVMCompiler:
         for op_name in ALL_OPCODES:
             if op_name in ("OP_LOAD_EXT", "OP_STORE_EXT") and not self.ext_mut_names:
                 continue
+            if op_name in ("OP_LOAD_HEAP", "OP_STORE_HEAP") and not self.uses_shared_heap:
+                continue
+            if op_name in ("OP_LOAD_PRIV_HEAP", "OP_STORE_PRIV_HEAP") and not self.uses_priv_heap:
+                continue
+            if op_name == "OP_PEER_CLOSURE" and not self.uses_peer_closure:
+                continue
             if op_name == "OP_AWAIT" and not is_async:
                 continue
             for variant_idx, raw_byte in enumerate(self.op_aliases[op_name]):
                 lbl = self._disp_label(raw_byte)
                 body_js = self._render_polymorphic_handler(op_name, variant_idx, vnames)
-                case_blocks.append(f"case {lbl}:{body_js}")
+                case_blocks.append(f"case {self._format_case_expr(lbl)}:{body_js}")
 
         for idx, dec_byte in enumerate(self.decoy_op_bytes):
             lbl = self._disp_label(dec_byte)
             case_blocks.append(
-                self._make_decoy_opcode_case(lbl, idx, v_st, v_rg, v_rk, v_pc, v_bp, v_nb, v_nu, v_x, v_y)
+                self._make_decoy_opcode_case(
+                    self._format_case_expr(lbl), idx, vnames
+                )
             )
 
         self.rng.shuffle(case_blocks)
-        case_blocks.append("default:throw 0;")
+        case_blocks.append(f"default:{s.fault_fn}({e_bc_js});")
 
-        m_pc = self.meta_perm[0]
-        m_rg = self.meta_perm[1]
-        m_rk = self.meta_perm[2]
+        sg_slot_base = 2 if is_async else 0
+        sg_cnt_idx = 1 if is_async else 0
+        if self.anti_beautify:
+            sg_check_js = (
+                f"let {v_sg}={sg_var}[{sg_slot_base}];"
+                f"if(!{s.qjs_mode_var}&&( ({sg_cnt_var}[{sg_cnt_idx}]++&4095)===0 )){{const {v_ss}={s.ts_call_fn}({fn_name});"
+                f"let {v_sh}=({hex(self.sg_basis16)}^{v_ss}.length)&65535;"
+                f"for(let {v_si}=0;{v_si}<{v_ss}.length;{v_si}++)"
+                f"{v_sh}={s.imul_fn}({v_sh}^{v_ss}.charCodeAt({v_si}),{hex(self.sg_mult16)})&65535;"
+                f"{v_sg}=({v_sh}^{sg_var}[{sg_slot_base + 1}])&65535;"
+                f"if({v_sg}!=={sg_var}[{sg_slot_base}]){s.fault_fn}({e_int_js});}}"
+            )
+        else:
+            sg_check_js = f"const {v_sg}={sg_var}[{sg_slot_base}];"
 
-        env_init_elems = ["", ""]
-        env_init_elems[env_rg] = v_rg
-        env_init_elems[env_par] = p_env
-        env_init_js = f"[{env_init_elems[0]},{env_init_elems[1]}]"
+        raw_op_decode_js = (
+            f"if(!({v_pc}<{bc_var}.length)){s.fault_fn}({e_bc_js});"
+            f"{v_t0}={bc_var}[{v_pc}];"
+            f"{self.byte_circuit.emit_decode_statements_js(v_t0, v_rk, v_pc)}"
+            f"{self.rk_stepper.emit_step_js(v_rk, v_t0, v_pc)}"
+            f"{v_pc}++;"
+            f"{v_op}=((({v_t0}^{v_dm})*{self.disp_odd})+{self.disp_add})&255;"
+        )
+
+        is_alloc_js = (
+            f"{v_is_off}=new {s.i32_ctor}(128);{v_is_off}.fill(-1);{v_is_val}=new {s.arr_ctor}(128);"
+            if not is_async else ""
+        )
+        op_fetch_js = (
+            f"if({v_icon}){{"
+            f"{v_isl}={v_pc}&{ic_mask};"
+            f"if({v_ic_pc}[{v_isl}]==={v_pc}&&{v_ic_rk}[{v_isl}]==={v_rk}){{"
+            f"{v_ihit}=!0;{v_op}={v_ic_op}[{v_isl}];"
+            f"{v_a0}={v_ic_a0}[{v_isl}];{v_a1}={v_ic_a1}[{v_isl}];{v_a2}={v_ic_a2}[{v_isl}];{v_a3}={v_ic_a3}[{v_isl}];"
+            f"{v_pc}={v_ic_np}[{v_isl}];{v_rk}={v_ic_nr}[{v_isl}];}}"
+            f"else{{{v_ihit}=!1;{v_ipc}={v_pc};{v_irk}={v_rk};{raw_op_decode_js}}}}}"
+            f"else{{{v_ihit}=!1;"
+            f"if(++{v_ops}===256){{"
+            f"{v_ic_pc}=new {s.i32_ctor}({ic_size});{v_ic_pc}.fill(-1);"
+            f"{v_ic_rk}=new {s.u16_ctor}({ic_size});{v_ic_op}=new {s.u8_ctor}({ic_size});"
+            f"{v_ic_np}=new {s.i32_ctor}({ic_size});{v_ic_nr}=new {s.u16_ctor}({ic_size});"
+            f"{v_ic_a0}=new {s.i32_ctor}({ic_size});{v_ic_a1}=new {s.i32_ctor}({ic_size});"
+            f"{v_ic_a2}=new {s.i32_ctor}({ic_size});{v_ic_a3}=new {s.i32_ctor}({ic_size});"
+            f"{is_alloc_js}"
+            f"{v_icon}=!0;{v_isl}={v_pc}&{ic_mask};{v_ipc}={v_pc};{v_irk}={v_rk};}}"
+            f"{raw_op_decode_js}}}"
+        )
+
+        if not is_async:
+            st_init_js = f"{ev_p['spsp']}>0?{ev_p['spool']}[--{ev_p['spsp']}]:[]"
+            rg_init_js = f"({v_rn}<=16&&{ev_p['rpsp']}>0)?{ev_p['rpool']}[--{ev_p['rpsp']}]:new {s.arr_ctor}({v_rn})"
+            local_ic_decls_js = f",{v_cs}=null,{v_csp}=0,{v_lcf}=null,{v_lcd}=null"
+            enter_sync_js = f"++{s.sync_depth_var};"
+            unwind_cs_catch_js = (
+                f"while({v_tsp}<={v_btsp}){{"
+                f"if(!{v_csp})throw {v_er};"
+                f"while({v_sp}>{v_bsp}){v_st}[--{v_sp}]=void 0;"
+                f"if(!{v_hc}){{for(let {v_k}=0;{v_k}<{v_rn};{v_k}++){v_rg}[{v_k}]=void 0;"
+                f"if({v_rn}<=16&&{ev_p['rpsp']}<16){ev_p['rpool']}[{ev_p['rpsp']}++]={v_rg};}}"
+                f"const {v_u}={v_csp}-12;"
+                f"{v_pc}={v_cs}[{v_u}];{v_bp}={v_cs}[{v_u}+1];{v_rk}={v_cs}[{v_u}+2];{v_ct}={v_cs}[{v_u}+3];"
+                f"{v_rg}={v_cs}[{v_u}+4];{v_rn}={v_cs}[{v_u}+5];{v_hc}={v_cs}[{v_u}+6];"
+                f"{p_ths}={v_cs}[{v_u}+7];{p_arg}={v_cs}[{v_u}+8];{p_env}={v_cs}[{v_u}+9];"
+                f"{v_bsp}={v_cs}[{v_u}+10];{v_btsp}={v_cs}[{v_u}+11];"
+                f"for(let {v_k}={v_u};{v_k}<{v_csp};{v_k}++){v_cs}[{v_k}]=void 0;"
+                f"{v_csp}={v_u};{v_pev}={p_env}?{p_env}[{env_rg}]:null;}}"
+            )
+            finally_tail_js = (
+                f"while({v_sp}>0){v_st}[--{v_sp}]=void 0;"
+                f"if({ev_p['spsp']}<16){ev_p['spool']}[{ev_p['spsp']}++]={v_st};else {v_st}.length=0;"
+                f"if({v_tr}){{while({v_tsp}>0){v_tr}[--{v_tsp}]=void 0;{v_tr}.length=0;}}"
+                f"if(!{v_hc}){{for(let {v_k}=0;{v_k}<{v_rn};{v_k}++){v_rg}[{v_k}]=void 0;"
+                f"if({v_rn}<=16&&{ev_p['rpsp']}<16){ev_p['rpool']}[{ev_p['rpsp']}++]={v_rg};}}"
+                f"if({v_cs}){{while({v_csp}>0){{const {v_u}={v_csp}-12,{v_x}={v_cs}[{v_u}+4],{v_y}={v_cs}[{v_u}+5];"
+                f"if(!{v_cs}[{v_u}+6])for(let {v_k}=0;{v_k}<{v_y};{v_k}++){v_x}[{v_k}]=void 0;"
+                f"for(let {v_k}={v_u};{v_k}<{v_csp};{v_k}++){v_cs}[{v_k}]=void 0;{v_csp}={v_u};}}"
+                f"{v_cs}.length=0;}}"
+                f"{v_lcf}={v_lcd}={v_pev}=null;"
+                f"if(--{s.sync_depth_var}===0){s.wipe_all_fn}();"
+            )
+        else:
+            st_init_js = "[]"
+            rg_init_js = f"new {s.arr_ctor}({v_rn})"
+            local_ic_decls_js = (
+                f",{v_ops}=0,{v_icon}=!1,"
+                f"{v_ic_pc}=null,{v_ic_rk}=null,{v_ic_op}=null,{v_ic_np}=null,{v_ic_nr}=null,"
+                f"{v_ic_a0}=null,{v_ic_a1}=null,{v_ic_a2}=null,{v_ic_a3}=null"
+            )
+            enter_sync_js = ""
+            unwind_cs_catch_js = f"if(!{v_tsp})throw {v_er};"
+            finally_tail_js = (
+                f"while({v_sp}>0){v_st}[--{v_sp}]=void 0;{v_st}.length=0;"
+                f"if({v_tr}){{while({v_tsp}>0){v_tr}[--{v_tsp}]=void 0;{v_tr}.length=0;}}"
+                f"if(!{v_hc})for(let {v_k}=0;{v_k}<{v_rn};{v_k}++){v_rg}[{v_k}]=void 0;"
+                f"if({v_icon}){{{v_ic_pc}.fill(0);{v_ic_rk}.fill(0);{v_ic_op}.fill(0);"
+                f"{v_ic_np}.fill(0);{v_ic_nr}.fill(0);"
+                f"{v_ic_a0}.fill(0);{v_ic_a1}.fill(0);{v_ic_a2}.fill(0);{v_ic_a3}.fill(0);}}"
+                f"{v_pev}=null;{f8_var}.fill(0);"
+            )
 
         async_kw = "async " if is_async else ""
         return (
-            f"{async_kw}function {fn_name}({p_fid},{p_ths},{p_arg},{p_env}){{"
+            f"{async_kw}function {fn_name}({p_cap},{p_ths},{p_arg},{p_env}){{"
             f"{lazy_unlock_call}"
-            f"const {v_mt}={meta_var}[{p_fid}],{v_bp}={v_mt}[{m_pc}]^{hex(self.meta_pc_mask)},{v_st}=[],{v_tr}=[];"
-            f"let {v_pc}={v_bp},{v_rk}=({v_mt}[{m_rk}]^({mkey_var}&65535))&65535,{v_rg}=new Array({v_mt}[{m_rg}]^{hex(self.meta_reg_mask)});"
-            f"const {v_ev}={env_init_js};"
-            f"{nb_js}{readers_js}"
-            f"for(;;){{try{{for(;;){{const {v_op}=(Math.imul({v_nb}(),{self.disp_odd})+{self.disp_add})&255;"
+            f"{sg_check_js}"
+            f"const {p_fid}={meta_unlock_fn}({p_cap},{v_sg}),{v_dm}=({disp_byte_var}^{v_sg})&255,{v_st}={st_init_js};"
+            f"let {v_ct}=(({p_cap}^{wire_pad_var})>>>16),{v_bp}={ubp_var}[{p_fid}],{v_pc}={v_bp},{v_rk}={urk_var}[{p_fid}],"
+            f"{v_rn}={urg_var}[{p_fid}],{v_rg}={rg_init_js},{v_pev}={p_env}?{p_env}[{env_rg}]:null,"
+            f"{v_sp}=0,{v_bsp}=0,{v_tr}=null,{v_tsp}=0,{v_btsp}=0,{v_hc}=!1,"
+            f"{v_op}=0,{v_t0}=0,{v_t1}=0,{v_t2}=0,{v_t3}=0,"
+            f"{v_ihit}=!1,{v_isl}=0,{v_ipc}=0,{v_irk}=0,"
+            f"{v_a0}=0,{v_a1}=0,{v_a2}=0,{v_a3}=0{local_ic_decls_js};"
+            f"{enter_sync_js}"
+            f"try{{for(;;){{try{{for(;;){{{op_fetch_js}"
             f"switch({v_op}){{{''.join(case_blocks)}}}}}}}"
-            f"catch({v_er}){{if(!{v_tr}.length)throw {v_er};"
-            f"const {v_x}={v_tr}.pop();{v_st}.length={v_x}[{try_sp}];{v_st}.push({v_er});"
-            f"{v_pc}={v_x}[{try_pc}];{v_rk}=({v_x}[{try_rk}]^({mkey_var}&65535))&65535;}}}}"
+            f"catch({v_er}){{if({s.is_fatal_fn}({v_er}))throw {v_er};"
+            f"{unwind_cs_catch_js}"
+            f"const {v_x}={v_tr}[--{v_tsp}];{v_tr}[{v_tsp}]=void 0;"
+            f"const {v_y}={v_x}[{try_sp}];while({v_sp}>{v_y}){v_st}[--{v_sp}]=void 0;"
+            f"{v_st}[{v_sp}++]={v_er};{v_pc}={v_x}[{try_pc}];"
+            f"{v_rk}=({v_x}[{try_rk}]^({wire_pad_var}&65535)^{v_ct}^{v_sg})&65535;}}}}}}"
+            f"finally{{{finally_tail_js}}}"
             f"}}"
         )
 
     def _render_polymorphic_handler(self, op_name: str, variant: int, v: Dict[str, str]) -> str:
-        st, rg, ev, rk, pc, bp = v["st"], v["rg"], v["ev"], v["rk"], v["pc"], v["bp"]
-        nb, nu, n3, n4, rw = v["nb"], v["nu"], v["n3"], v["n4"], v["rw"]
+        s = self.suite
+        is_async: bool = bool(v["is_async"])
+        bc_var, e_bc_js = v["bc_var"], v["e_bc_js"]
+        st, sp, bsp, rg, rn, rk, pc, bp = v["st"], v["sp"], v["bsp"], v["rg"], v["rn"], v["rk"], v["pc"], v["bp"]
+        pev, lcf, lcd = v["pev"], v["lcf"], v["lcd"]
+        rpool, rpsp, earg = v["rpool"], v["rpsp"], v["earg"]
+        tr, tsp, btsp, cs, csp, hc = v["tr"], v["tsp"], v["btsp"], v["cs"], v["csp"], v["hc"]
+        ct, sg, op_var = v["ct"], v["sg"], v["op"]
+        t0, t1, t2, t3 = v["t0"], v["t1"], v["t2"], v["t3"]
+        icon, ihit, isl, ipc, irk = v["icon"], v["ihit"], v["isl"], v["ipc"], v["irk"]
+        ic_pc, ic_rk, ic_op, ic_np, ic_nr = v["ic_pc"], v["ic_rk"], v["ic_op"], v["ic_np"], v["ic_nr"]
+        ic_a0, ic_a1, ic_a2, ic_a3 = v["ic_a0"], v["ic_a1"], v["ic_a2"], v["ic_a3"]
+        is_off, is_val = v["is_off"], v["is_val"]
+        a0, a1, a2, a3 = v["a0"], v["a1"], v["a2"], v["a3"]
+        f8, fd = v["f8"], v["fd"]
+        ubp, urg, urk = v["ubp"], v["urg"], v["urk"]
+        wire_pad, clos_wm, step_b, meta_unlock = v["wire_pad"], v["clos_wm"], v["step_b"], v["meta_unlock"]
+        mk_clos, mk_peer = v["mk_clos"], v["mk_peer"]
         x, y, k, c, d, u = v["x"], v["y"], v["k"], v["c"], v["d"], v["u"]
         env_rg, env_par = v["env_rg"], v["env_par"]
-        consts, roots, dec_str = v["consts"], v["roots"], v["dec_str"]
+        roots, intr, std_arr = v["roots"], v["intr"], v["std"]
+        peers_arr, peer_k4, peer_memo = v["peers"], v["peer_k4"], v["peer_memo"]
+        heap_arr, priv_heap_arr = v["heap"], v["priv_heap"]
+        dec_str, get_prop_str = v["dec_str"], v["get_prop_str"]
         ext_get, ext_set = v["ext_get"], v["ext_set"]
-        p_fid, p_ths, p_arg, p_env = v["p_fid"], v["p_ths"], v["p_arg"], v["p_env"]
+        p_ths, p_arg, p_env = v["p_ths"], v["p_arg"], v["p_env"]
+        ip_def, ip_asg, ip_rst, ip_git, ip_nxt, ip_irs, ip_typ, ip_ins, ip_in, ip_del = self.intr_perm
 
         def _push_js(expr: str, mode: int) -> str:
-            m = mode % 3
-            if m == 0:
-                return f"{st}.push({expr});"
-            if m == 1:
-                return f"{st}[{st}.length]={expr};"
-            return f"{{const {u}={st}.length;{st}[{u}]={expr};}}"
+            if mode % 2 == 0:
+                return f"{{const {u}={expr};{st}[{sp}++]={u};}}"
+            return f"{{const {u}={expr};{st}[{sp}]={u};{sp}+=1;}}"
+
+        def _pop_to(dst: str, declare_const: bool = True) -> str:
+            kw = "const " if declare_const else ""
+            return f"if({sp}<={bsp}){s.fault_fn}({e_bc_js});{kw}{dst}={st}[--{sp}];{st}[{sp}]=void 0;"
+
+        def _pop_n_to(dst: str, cnt_expr: str) -> str:
+            return (
+                f"if({sp}-{bsp}<{cnt_expr}){s.fault_fn}({e_bc_js});"
+                f"const {dst}=new {s.arr_ctor}({cnt_expr});"
+                f"for(let {t3}={cnt_expr}-1;{t3}>=0;{t3}--){{{dst}[{t3}]={st}[--{sp}];{st}[{sp}]=void 0;}}"
+            )
+
+        def _inl_byte(tmp: str) -> str:
+            return (
+                f"{tmp}={bc_var}[{pc}];"
+                f"{self.byte_circuit.emit_decode_statements_js(tmp, rk, pc)}"
+                f"{self.rk_stepper.emit_step_js(rk, tmp, pc)}"
+                f"{pc}++;"
+            )
+
+        def _rd_u8_fast(dst: str, decl: str = "const ") -> str:
+            return f"if(!({pc}<{bc_var}.length)){s.fault_fn}({e_bc_js});{_inl_byte(t0)}{decl}{dst}={t0};"
+
+        def _rd_u16_fast(dst: str, decl: str = "const ") -> str:
+            comb = f"({t0}|({t1}<<8))" if self.little_endian else f"(({t0}<<8)|{t1})"
+            return f"if({pc}+1>={bc_var}.length){s.fault_fn}({e_bc_js});{_inl_byte(t0)}{_inl_byte(t1)}{decl}{dst}={comb};"
+
+        def _rd_u8_cold(dst: str, decl: str = "const ") -> str:
+            return (
+                f"if(!({pc}<{bc_var}.length)){s.fault_fn}({e_bc_js});"
+                f"{t0}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t0}>>>8;{decl}{dst}={t0}&255;"
+            )
+
+        def _rd_u16_cold(dst: str, decl: str = "const ") -> str:
+            comb = f"(({t0}&255)|(({t1}&255)<<8))" if self.little_endian else f"((({t0}&255)<<8)|({t1}&255))"
+            return (
+                f"if({pc}+1>={bc_var}.length){s.fault_fn}({e_bc_js});"
+                f"{t0}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t0}>>>8;"
+                f"{t1}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t1}>>>8;"
+                f"{decl}{dst}={comb};"
+            )
+
+        def _rd_u24_cold(dst: str, decl: str = "const ") -> str:
+            comb = (
+                f"(({t0}&255)|(({t1}&255)<<8)|(({t2}&255)<<16))"
+                if self.little_endian else
+                f"((({t0}&255)<<16)|(({t1}&255)<<8)|({t2}&255))"
+            )
+            return (
+                f"if({pc}+2>={bc_var}.length){s.fault_fn}({e_bc_js});"
+                f"{t0}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t0}>>>8;"
+                f"{t1}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t1}>>>8;"
+                f"{t2}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t2}>>>8;"
+                f"{decl}{dst}={comb};"
+            )
+
+        def _rd_u32_cold(dst: str, decl: str = "const ", unsigned: bool = False) -> str:
+            comb = (
+                f"((({t0}&255)|(({t1}&255)<<8)|(({t2}&255)<<16)|(({t3}&255)<<24)){'>>>0' if unsigned else '|0'})"
+                if self.little_endian else
+                f"(((({t0}&255)<<24)|(({t1}&255)<<16)|(({t2}&255)<<8)|({t3}&255)){'>>>0' if unsigned else '|0'})"
+            )
+            return (
+                f"if({pc}+3>={bc_var}.length){s.fault_fn}({e_bc_js});"
+                f"{t0}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t0}>>>8;"
+                f"{t1}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t1}>>>8;"
+                f"{t2}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t2}>>>8;"
+                f"{t3}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t3}>>>8;"
+                f"{decl}{dst}={comb};"
+            )
+
+        def _rd_raw16(dst: str, decl: str = "const ") -> str:
+            comb = f"({bc_var}[{pc}]|({bc_var}[{pc}+1]<<8))" if self.little_endian else f"(({bc_var}[{pc}]<<8)|{bc_var}[{pc}+1])"
+            return f"if({pc}+1>={bc_var}.length){s.fault_fn}({e_bc_js});{decl}{dst}={comb};{pc}+=2;"
+
+        def _rd_branch_fast(dst_pc: str, dst_delta: str, decl: str = "const ") -> str:
+            if self.swap_branch_wire:
+                return f"{_rd_raw16(dst_delta, decl)}{_rd_u16_fast(dst_pc, decl)}"
+            return f"{_rd_u16_fast(dst_pc, decl)}{_rd_raw16(dst_delta, decl)}"
+
+        def _rd_branch_cold(dst_pc: str, dst_delta: str) -> str:
+            if self.swap_branch_wire:
+                return f"{_rd_raw16(dst_delta)}{_rd_u16_cold(dst_pc)}"
+            return f"{_rd_u16_cold(dst_pc)}{_rd_raw16(dst_delta)}"
+
+        ic_hdr = f"{ic_pc}[{isl}]={ipc};{ic_rk}[{isl}]={irk};{ic_op}[{isl}]={op_var};{ic_np}[{isl}]={pc};{ic_nr}[{isl}]={rk};"
+        s0 = f"if(!{ihit}&&{icon}){{{ic_hdr}}}"
+        s1 = f"if({icon}){{{ic_hdr}{ic_a0}[{isl}]={a0};}}"
+        s2 = f"if({icon}){{{ic_hdr}{ic_a0}[{isl}]={a0};{ic_a1}[{isl}]={a1};}}"
+        s3 = f"if({icon}){{{ic_hdr}{ic_a0}[{isl}]={a0};{ic_a1}[{isl}]={a1};{ic_a2}[{isl}]={a2};}}"
+        s4 = f"if({icon}){{{ic_hdr}{ic_a0}[{isl}]={a0};{ic_a1}[{isl}]={a1};{ic_a2}[{isl}]={a2};{ic_a3}[{isl}]={a3};}}"
 
         noise = f"void({rk}^{pc});" if self.rng.random() < 0.28 else ""
 
+        u_ps = self._std_key_to_phys["__UNDEF"]
+        n_ps = self._std_key_to_phys["__NULL"]
+        t_ps = self._std_key_to_phys["__TRUE"]
+        f_ps = self._std_key_to_phys["__FALSE"]
+
         if op_name == "OP_UNDEF":
-            expr = ("void 0", "[][0]", "void 1")[variant % 3]
-            return f"{noise}{_push_js(expr, variant)}break;"
+            return f"{s0}{noise}{st}[{sp}++]={std_arr}[{u_ps}];break;"
         if op_name == "OP_NULL":
-            return f"{noise}{_push_js('null', variant)}break;"
+            return f"{s0}{noise}{st}[{sp}++]={std_arr}[{n_ps}];break;"
         if op_name == "OP_TRUE":
-            expr = ("!0", "!!1", f"(({rk}|1)!==0)")[variant % 3]
-            return f"{noise}{_push_js(expr, variant)}break;"
+            return f"{s0}{noise}{st}[{sp}++]={std_arr}[{t_ps}];break;"
         if op_name == "OP_FALSE":
-            expr = ("!1", "!true", f"(({rk}&0)!==0)")[variant % 3]
-            return f"{noise}{_push_js(expr, variant)}break;"
+            return f"{s0}{noise}{st}[{sp}++]={std_arr}[{f_ps}];break;"
         if op_name == "OP_THIS":
-            return f"{_push_js(v['p_ths'], variant)}break;"
+            return f"{s0}{st}[{sp}++]={p_ths};break;"
         if op_name == "OP_POP":
-            if variant % 3 == 0:
-                return f"{noise}{st}.pop();break;"
-            if variant % 3 == 1:
-                return f"{noise}{st}.length-=1;break;"
-            return f"{noise}{st}.splice({st}.length-1,1);break;"
+            return f"{{{s0}{noise}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[--{sp}]=void 0;break;}}"
         if op_name == "OP_DUP":
-            return f"{noise}{_push_js(f'{st}[{st}.length-1]', variant)}break;"
+            return f"{{{s0}{noise}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}]={st}[{sp}-1];{sp}++;break;}}"
         if op_name == "OP_DUP2":
-            return f"{{const {x}={st}.length;{st}.push({st}[{x}-2],{st}[{x}-1]);break;}}"
+            return f"{{{s0}if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});const {x}={st}[{sp}-2],{y}={st}[{sp}-1];{st}[{sp}++]={x};{st}[{sp}++]={y};break;}}"
         if op_name == "OP_SWAP":
-            return f"{{const {x}={st}.length-1,{y}={st}[{x}];{st}[{x}]={st}[{x}-1];{st}[{x}-1]={y};break;}}"
+            return f"{{{s0}if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});const {x}={sp}-1,{y}={st}[{x}];{st}[{x}]={st}[{x}-1];{st}[{x}-1]={y};break;}}"
 
         if op_name == "OP_IMM_I8":
-            return f"{noise}{_push_js(f'({nb}()<<24)>>24', variant)}break;"
+            return f"{{{noise}if(!{ihit}){{{_rd_u8_fast(a0, '')}{a0}=({a0}<<24)>>24;{s1}}}{st}[{sp}++]={a0};break;}}"
         if op_name == "OP_IMM_I16":
-            return f"{noise}{_push_js(f'({nu}()<<16)>>16', variant)}break;"
+            return f"{{{noise}if(!{ihit}){{{_rd_u16_fast(a0, '')}{a0}=({a0}<<16)>>16;{s1}}}{st}[{sp}++]={a0};break;}}"
         if op_name == "OP_IMM_I32":
-            return f"{_push_js(f'{n4}()', variant)}break;"
-        if op_name == "OP_CONST":
-            return f"{_push_js(f'{consts}[{nu}()]', variant)}break;"
+            return f"{{if(!{ihit}){{{_rd_u32_cold(a0, '')}{s1}}}{st}[{sp}++]={a0};break;}}"
+        if op_name == "OP_IMM_F64":
+            return (
+                f"{{if({pc}+7>={bc_var}.length){s.fault_fn}({e_bc_js});"
+                f"for(let {k}=0;{k}<8;{k}++){{{t0}={step_b}({bc_var}[{pc}],{rk},{pc});{pc}++;{rk}={t0}>>>8;{f8}[{k}]={t0}&255;}}"
+                f"const {x}={fd}.getFloat64(0,!0);{fd}.setFloat64(0,0,!0);{st}[{sp}++]={x};break;}}"
+            )
 
         if op_name == "OP_STR":
-            read_str = f"const {y}={nu}(),{x}={n3}();" if self.swap_str_wire else f"const {x}={n3}(),{y}={nu}();"
-            return f"{{{read_str}{_push_js(f'{dec_str}({p_fid},{pc},{x},{y},-1)', variant)}break;}}"
+            read_str = f"{_rd_u16_cold(a1, '')}{_rd_u24_cold(a0, '')}{_rd_u16_cold(a2, '')}" if self.swap_str_wire else f"{_rd_u24_cold(a0, '')}{_rd_u16_cold(a1, '')}{_rd_u16_cold(a2, '')}"
+            if not is_async:
+                return (
+                    f"{{if(!{ihit}){{{read_str}{s3}}}let {x};"
+                    f"if({icon}&&{a1}<=17){{const {u}=(({a0}*{hex(self.str_ring_mult)})>>>5)&127;"
+                    f"{x}={is_off}[{u}]==={a0}?{is_val}[{u}]:({is_off}[{u}]={a0},{is_val}[{u}]={dec_str}({a0},{a1},{a2},-1,{sg}));}}"
+                    f"else {x}={dec_str}({a0},{a1},{a2},-1,{sg});"
+                    f"{st}[{sp}++]={x};break;}}"
+                )
+            return f"{{if(!{ihit}){{{read_str}{s3}}}{_push_js(f'{dec_str}({a0},{a1},{a2},-1,{sg})', variant)}break;}}"
         if op_name == "OP_STR_HOT":
-            read_str = f"const {c}={nu}(),{y}={nu}(),{x}={n3}();" if self.swap_str_wire else f"const {c}={nu}(),{x}={n3}(),{y}={nu}();"
-            return f"{{{read_str}{_push_js(f'{dec_str}({p_fid},{pc},{x},{y},{c})', variant)}break;}}"
+            read_str = f"{_rd_u16_cold(a0, '')}{_rd_u16_cold(a2, '')}{_rd_u24_cold(a1, '')}{_rd_u16_cold(a3, '')}" if self.swap_str_wire else f"{_rd_u16_cold(a0, '')}{_rd_u24_cold(a1, '')}{_rd_u16_cold(a2, '')}{_rd_u16_cold(a3, '')}"
+            return f"{{if(!{ihit}){{{read_str}{s4}}}{_push_js(f'{dec_str}({a1},{a2},{a3},{a0},{sg})', variant)}break;}}"
         if op_name == "OP_STR_JOIN":
             empty_q = '""'
             if variant % 2 == 0:
-                return f"{{const {c}={nb}(),{y}={st}.splice({st}.length-{c},{c});{_push_js(f'{y}.join({empty_q})', variant)}break;}}"
-            return f"{{let {c}={nb}(),{y}={empty_q};while({c}-->0){y}={st}.pop()+{y};{_push_js(y, variant)}break;}}"
+                return (
+                    f"{{{_rd_u8_cold(c)}let {x}={empty_q};"
+                    f"if({c}){{{_pop_n_to(y, c)}for(let {k}=0;{k}<{c};{k}++){{{x}+={y}[{k}];{y}[{k}]=void 0;}}}}"
+                    f"{st}[{sp}++]={x};break;}}"
+                )
+            return f"{{{_rd_u8_cold(c, 'let ')}let {y}={empty_q};while({c}-->0){{{_pop_to(x)}{y}={x}+{y};}}{st}[{sp}++]={y};break;}}"
 
         if op_name == "OP_LOAD_LOCAL":
-            src_arr = rg if (variant % 2 == 0) else f"{ev}[{env_rg}]"
-            return f"{noise}{_push_js(f'{src_arr}[{nu}()]', variant)}break;"
+            if variant % 2 == 0:
+                return f"{{{noise}if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{st}[{sp}++]={rg}[{a0}];break;}}"
+            return f"{{{noise}if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}const {x}={rg}[{a0}];{st}[{sp}++]={x};break;}}"
         if op_name == "OP_STORE_LOCAL":
-            dst_arr = rg if (variant % 2 == 0) else f"{ev}[{env_rg}]"
-            if variant % 3 == 2:
-                return f"{{const {c}={nu}(),{x}={st}[{st}.length-1];{st}.length--;{dst_arr}[{c}]={x};break;}}"
-            return f"{noise}{dst_arr}[{nu}()]={st}.pop();break;"
+            return f"{{{noise}if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{_pop_to(x)}{rg}[{a0}]={x};break;}}"
 
         if op_name == "OP_CELL_NEW":
-            return f"{rg}[{nu}()]=[void 0];break;"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{rg}[{a0}]=[void 0];break;}}"
         if op_name == "OP_CELL_GET_LOCAL":
-            return f"{_push_js(f'{rg}[{nu}()][0]', variant)}break;"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{st}[{sp}++]={rg}[{a0}][0];break;}}"
         if op_name == "OP_CELL_SET_LOCAL":
-            return f"{rg}[{nu}()][0]={st}.pop();break;"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{_pop_to(x)}{rg}[{a0}][0]={x};break;}}"
         if op_name == "OP_CELL_REBOX":
-            return f"{{const {c}={nu}();{rg}[{c}]=[{rg}[{c}][0]];break;}}"
+            return f"{{{_rd_u16_cold(c)}{rg}[{c}]=[{rg}[{c}][0]];break;}}"
 
         if op_name in ("OP_LOAD_UPVAL", "OP_STORE_UPVAL", "OP_CELL_GET_UPVAL", "OP_CELL_SET_UPVAL"):
-            read_uv = f"const {c}={nu}();let {d}={nb}()" if self.swap_upval_wire else f"let {d}={nb}();const {c}={nu}()"
-            walk_uv = f"let {u}={ev};while({d}-->0){u}={u}[{env_par}];"
+            read_uv = f"{_rd_u16_fast(a0, '')}{_rd_u8_fast(a1, '')}" if self.swap_upval_wire else f"{_rd_u8_fast(a1, '')}{_rd_u16_fast(a0, '')}"
+            walk_uv = f"let {u}={pev};if({a1}!==1){{let {y}={p_env},{d}={a1};while(--{d}>0){y}={y}[{env_par}];{u}={y}[{env_rg}];}}"
             if op_name == "OP_LOAD_UPVAL":
-                return f"{{{read_uv};{walk_uv}{_push_js(f'{u}[{env_rg}][{c}]', variant)}break;}}"
+                return f"{{if(!{ihit}){{{read_uv}{s2}}}{walk_uv}{st}[{sp}++]={u}[{a0}];break;}}"
             if op_name == "OP_STORE_UPVAL":
-                return f"{{{read_uv};{walk_uv}{u}[{env_rg}][{c}]={st}.pop();break;}}"
+                return f"{{if(!{ihit}){{{read_uv}{s2}}}{walk_uv}{_pop_to(x)}{u}[{a0}]={x};break;}}"
             if op_name == "OP_CELL_GET_UPVAL":
-                return f"{{{read_uv};{walk_uv}{_push_js(f'{u}[{env_rg}][{c}][0]', variant)}break;}}"
-            return f"{{{read_uv};{walk_uv}{u}[{env_rg}][{c}][0]={st}.pop();break;}}"
+                return f"{{if(!{ihit}){{{read_uv}{s2}}}{walk_uv}{st}[{sp}++]={u}[{a0}][0];break;}}"
+            return f"{{if(!{ihit}){{{read_uv}{s2}}}{walk_uv}{_pop_to(x)}{u}[{a0}][0]={x};break;}}"
 
         if op_name == "OP_LOAD_ROOT":
-            return f"{noise}{_push_js(f'{roots}[{nu}()]', variant)}break;"
+            return f"{{{noise}if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{st}[{sp}++]={roots}[{a0}];break;}}"
+        if op_name == "OP_LOAD_STD":
+            return f"{{{noise}if(!{ihit}){{{_rd_u8_cold(a0, '')}{a0}^={hex(self.std_slot_mask)};{s1}}}{st}[{sp}++]={std_arr}[{a0}];break;}}"
+        if op_name == "OP_LOAD_HEAP":
+            return f"{{{noise}if(!{ihit}){{{_rd_u16_cold(a0, '')}{a0}^={hex(self.heap_slot_mask)};{s1}}}{st}[{sp}++]={heap_arr}[{a0}];break;}}"
+        if op_name == "OP_STORE_HEAP":
+            return f"{{if(!{ihit}){{{_rd_u16_cold(a0, '')}{a0}^={hex(self.heap_slot_mask)};{s1}}}{_pop_to(x)}{heap_arr}[{a0}]={x};break;}}"
+        if op_name == "OP_LOAD_PRIV_HEAP":
+            return f"{{{noise}if(!{ihit}){{{_rd_u16_cold(a0, '')}{a0}^={hex(self.priv_heap_slot_mask)};{s1}}}{st}[{sp}++]={priv_heap_arr}[{a0}];break;}}"
+        if op_name == "OP_STORE_PRIV_HEAP":
+            return f"{{if(!{ihit}){{{_rd_u16_cold(a0, '')}{a0}^={hex(self.priv_heap_slot_mask)};{s1}}}{_pop_to(x)}{priv_heap_arr}[{a0}]={x};break;}}"
         if op_name == "OP_LOAD_EXT":
-            return f"{_push_js(f'{ext_get}({nu}())', variant)}break;"
+            return f"{{{_rd_u16_cold(c)}{_push_js(f'{ext_get}({c})', variant)}break;}}"
         if op_name == "OP_STORE_EXT":
-            return f"{ext_set}({nu}(),{st}.pop());break;"
+            return f"{{{_rd_u16_cold(c)}{_pop_to(x)}{ext_set}({c},{x});break;}}"
         if op_name == "OP_GET_ARG":
-            return f"{_push_js(f'{p_arg}[{nu}()]', variant)}break;"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}{st}[{sp}++]={p_arg}[{a0}];break;}}"
         if op_name == "OP_REST_ARGS":
-            return f"{_push_js(f'{p_arg}.slice({nu}())', variant)}break;"
+            return (
+                f"{{{_rd_u16_cold(c)}const {d}={p_arg}.length>{c}?{p_arg}.length-{c}:0,{y}=new {s.arr_ctor}({d});"
+                f"for(let {k}=0;{k}<{d};{k}++){y}[{k}]={p_arg}[{c}+{k}];{st}[{sp}++]={y};break;}}"
+            )
 
         if op_name == "OP_ARRAY":
-            return f"{{const {c}={nu}();{_push_js(f'{c}?{st}.splice({st}.length-{c},{c}):[]', variant)}break;}}"
+            return f"{{{_rd_u16_cold(c)}if({c}){{{_pop_n_to(y, c)}{st}[{sp}++]={y};}}else {st}[{sp}++]=[];break;}}"
         if op_name == "OP_ARRAY_PUSH":
-            return f"{{const {y}={st}.pop();{st}[{st}.length-1].push({y});break;}}"
+            return f"{{{s0}{_pop_to(y)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});const {x}={st}[{sp}-1];{x}[{x}.length]={y};break;}}"
         if op_name == "OP_ARRAY_HOLE":
-            return f"{st}[{st}.length-1].length++;break;"
+            return f"{{{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1].length++;break;}}"
         if op_name == "OP_ARRAY_SPREAD":
-            return f"{{const {y}={st}.pop(),{x}={st}[{st}.length-1];for(const {k} of {y}){x}.push({k});break;}}"
+            return f"{{{s0}{_pop_to(y)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});const {x}={st}[{sp}-1];for(const {k} of {y}){x}[{x}.length]={k};break;}}"
         if op_name == "OP_OBJECT":
-            return f"{_push_js('{}', variant)}break;"
+            return f"{s0}{st}[{sp}++]={{}};break;"
         if op_name == "OP_DEFINE_PROP":
-            return (
-                f"{{const {y}={st}.pop(),{k}={st}.pop(),{x}={st}[{st}.length-1];"
-                f"Object.defineProperty({x},{k},{{value:{y},enumerable:!0,configurable:!0,writable:!0}});break;}}"
-            )
+            return f"{{{s0}{_pop_to(y)}{_pop_to(k)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{intr}[{ip_def}]({st}[{sp}-1],{k},{y});break;}}"
         if op_name == "OP_OBJECT_SPREAD":
-            return f"{{const {y}={st}.pop();Object.assign({st}[{st}.length-1],{y});break;}}"
+            return f"{{{s0}{_pop_to(y)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{intr}[{ip_asg}]({st}[{sp}-1],{y});break;}}"
         if op_name == "OP_GET_PROP":
-            if variant % 2 == 1:
-                return f"{{const {d}={st}.length-2;{st}[{d}]={st}[{d}][{st}[{d}+1]];{st}.length={d}+1;break;}}"
-            return f"{{const {k}={st}.pop(),{x}={st}.pop();{_push_js(f'{x}[{k}]', variant)}break;}}"
+            return f"{{{s0}if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});const {k}={st}[--{sp}];{st}[{sp}]=void 0;{st}[{sp}-1]={st}[{sp}-1][{k}];break;}}"
         if op_name == "OP_SET_PROP":
-            if variant % 2 == 1:
-                return f"{{const {d}={st}.length-3;{st}[{d}]=({st}[{d}][{st}[{d}+1]]={st}[{d}+2]);{st}.length={d}+1;break;}}"
-            return f"{{const {y}={st}.pop(),{k}={st}.pop(),{x}={st}.pop();{_push_js(f'{x}[{k}]={y}', variant)}break;}}"
+            return (
+                f"{{{s0}if({sp}-{bsp}<3){s.fault_fn}({e_bc_js});"
+                f"const {y}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"const {k}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"const {x}={st}[{sp}-1];{st}[{sp}-1]=({x}[{k}]={y});break;}}"
+            )
+        if op_name == "OP_SET_PROP_VOID":
+            return (
+                f"{{{s0}if({sp}-{bsp}<3){s.fault_fn}({e_bc_js});"
+                f"const {y}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"const {k}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"const {x}={st}[--{sp}];{st}[{sp}]=void 0;{x}[{k}]={y};break;}}"
+            )
         if op_name == "OP_DELETE_PROP":
-            return f"{{const {k}={st}.pop(),{x}={st}.pop();{_push_js(f'delete {x}[{k}]', variant)}break;}}"
+            return f"{{{s0}{_pop_to(k)}{_pop_to(x)}{_push_js(f'{intr}[{ip_del}]({x},{k})', variant)}break;}}"
+        if op_name == "OP_IN":
+            return f"{{{s0}{_pop_to(y)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]={intr}[{ip_in}]({st}[{sp}-1],{y});break;}}"
+        if op_name == "OP_INSTANCEOF":
+            return f"{{{s0}{_pop_to(y)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]={intr}[{ip_ins}]({st}[{sp}-1],{y});break;}}"
 
         if op_name in _OPCODE_TO_JS_BIN:
             js_op = _OPCODE_TO_JS_BIN[op_name]
-            sep = " " if js_op in ("in", "instanceof") else ""
-            if variant % 3 == 0:
-                return f"{{{noise}const {y}={st}.pop();{st}[{st}.length-1]=({st}[{st}.length-1]{sep}{js_op}{sep}{y});break;}}"
-            if variant % 3 == 1:
-                return f"{{{noise}const {d}={st}.length-2;{st}[{d}]=({st}[{d}]{sep}{js_op}{sep}{st}[{d}+1]);{st}.length={d}+1;break;}}"
-            return f"{{{noise}const {y}={st}.pop(),{x}={st}.pop();{_push_js(f'({x}{sep}{js_op}{sep}{y})', variant)}break;}}"
+            if variant % 2 == 0:
+                return f"{{{s0}{noise}if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});const {y}={st}[--{sp}];{st}[{sp}]=void 0;{st}[{sp}-1]=({st}[{sp}-1]{js_op}{y});break;}}"
+            return (
+                f"{{{s0}{noise}if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});"
+                f"const {x}={sp}-1,{y}={st}[{x}];{st}[{x}]=void 0;{sp}={x};{st}[{x}-1]=({st}[{x}-1]{js_op}{y});break;}}"
+            )
 
         if op_name == "OP_NEG":
-            return f"{st}[{st}.length-1]=-{st}[{st}.length-1];break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]=-{st}[{sp}-1];break;"
         if op_name == "OP_POS":
-            return f"{st}[{st}.length-1]=+{st}[{st}.length-1];break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]=+{st}[{sp}-1];break;"
         if op_name == "OP_NOT":
-            return f"{st}[{st}.length-1]=!{st}[{st}.length-1];break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]=!{st}[{sp}-1];break;"
         if op_name == "OP_BNOT":
-            return f"{st}[{st}.length-1]=~{st}[{st}.length-1];break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]=~{st}[{sp}-1];break;"
         if op_name == "OP_TYPEOF":
-            return f"{st}[{st}.length-1]=typeof {st}[{st}.length-1];break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]={intr}[{ip_typ}]({st}[{sp}-1]);break;"
         if op_name == "OP_VOID":
-            return f"{st}[{st}.length-1]=void 0;break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]={std_arr}[{u_ps}];break;"
+        if op_name == "OP_BIGINT":
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]={s.bi_ctor}({st}[{sp}-1]);break;"
 
         if op_name == "OP_CALL":
+            intra_call_js = ""
+            if not is_async:
+                intra_call_js = (
+                    f"const {d}={x}==={lcf}?{lcd}:({lcf}={x},{lcd}={s.wm_get_fn}({clos_wm},{x}));"
+                    f"if({d}!==void 0){{"
+                    f"const {u}={d}[4]>=0?{d}[4]:({d}[4]={meta_unlock}({d}[0],{sg}));"
+                    f"let {y};"
+                    f"if({a0}===0){y}={earg};"
+                    f"else if({a0}===1){{{y}=[{st}[--{sp}]];{st}[{sp}]=void 0;}}"
+                    f"else if({a0}===2){{const {k}={st}[--{sp}];{st}[{sp}]=void 0;{y}=[{st}[--{sp}],{k}];{st}[{sp}]=void 0;}}"
+                    f"else{{{y}=new {s.arr_ctor}({a0});for(let {k}={a0}-1;{k}>=0;{k}--){{{y}[{k}]={st}[--{sp}];{st}[{sp}]=void 0;}}}}"
+                    f"{st}[--{sp}]=void 0;"
+                    f"if(!{cs}){cs}=[];"
+                    f"{cs}[{csp}++]={pc};{cs}[{csp}++]={bp};{cs}[{csp}++]={rk};{cs}[{csp}++]={ct};"
+                    f"{cs}[{csp}++]={rg};{cs}[{csp}++]={rn};{cs}[{csp}++]={hc};{cs}[{csp}++]={p_ths};"
+                    f"{cs}[{csp}++]={p_arg};{cs}[{csp}++]={p_env};{cs}[{csp}++]={bsp};{cs}[{csp}++]={btsp};"
+                    f"{ct}=(({d}[0]^{wire_pad})>>>16);{bp}={ubp}[{u}];{pc}={bp};{rk}={urk}[{u}];"
+                    f"{rn}={urg}[{u}];{rg}=({rn}<=16&&{rpsp}>0)?{rpool}[--{rpsp}]:new {s.arr_ctor}({rn});"
+                    f"{p_env}={d}[1];{pev}={p_env}?{p_env}[{env_rg}]:null;{p_ths}={d}[3]?{d}[2]:void 0;{p_arg}={y};"
+                    f"{hc}=!1;{bsp}={sp};{btsp}={tsp};break;}}"
+                )
             return (
-                f"{{const {c}={nu}(),{y}={c}?{st}.splice({st}.length-{c},{c}):[],{x}={st}.pop();"
-                f"{_push_js(f'{x}(...{y})', variant)}break;}}"
+                f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}"
+                f"if({sp}-{bsp}<{a0}+1){s.fault_fn}({e_bc_js});"
+                f"const {x}={st}[{sp}-{a0}-1];"
+                f"{intra_call_js}"
+                f"if({a0}===0){{{st}[--{sp}]=void 0;{_push_js(f'{x}()', variant)}}}"
+                f"else if({a0}===1){{const {y}={st}[--{sp}];{st}[{sp}]=void 0;{st}[--{sp}]=void 0;{_push_js(f'{x}({y})', variant)}}}"
+                f"else if({a0}===2){{const {k}={st}[--{sp}];{st}[{sp}]=void 0;const {y}={st}[--{sp}];{st}[{sp}]=void 0;{st}[--{sp}]=void 0;{_push_js(f'{x}({y},{k})', variant)}}}"
+                f"else{{const {y}=new {s.arr_ctor}({a0});for(let {k}={a0}-1;{k}>=0;{k}--){{{y}[{k}]={st}[--{sp}];{st}[{sp}]=void 0;}}{st}[--{sp}]=void 0;{_push_js(f'{x}(...{y})', variant)}}}"
+                f"break;}}"
             )
         if op_name == "OP_CALL_ARR":
-            return f"{{const {y}={st}.pop(),{x}={st}.pop();{_push_js(f'{x}(...{y})', variant)}break;}}"
+            return f"{{{s0}{_pop_to(y)}{_pop_to(x)}{_push_js(f'{x}(...{y})', variant)}break;}}"
         if op_name == "OP_CALL_METHOD":
             return (
-                f"{{const {c}={nu}(),{y}={c}?{st}.splice({st}.length-{c},{c}):[],{k}={st}.pop(),{x}={st}.pop();"
-                f"{_push_js(f'{x}[{k}](...{y})', variant)}break;}}"
+                f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{s1}}}"
+                f"if({sp}-{bsp}<{a0}+2){s.fault_fn}({e_bc_js});"
+                f"if({a0}===0){{const {k}={st}[--{sp}];{st}[{sp}]=void 0;const {x}={st}[--{sp}];{st}[{sp}]=void 0;{_push_js(f'{x}[{k}]()', variant)}}}"
+                f"else if({a0}===1){{const {y}={st}[--{sp}];{st}[{sp}]=void 0;const {k}={st}[--{sp}];{st}[{sp}]=void 0;const {x}={st}[--{sp}];{st}[{sp}]=void 0;{_push_js(f'{x}[{k}]({y})', variant)}}}"
+                f"else if({a0}===2){{const {d}={st}[--{sp}];{st}[{sp}]=void 0;const {y}={st}[--{sp}];{st}[{sp}]=void 0;const {k}={st}[--{sp}];{st}[{sp}]=void 0;const {x}={st}[--{sp}];{st}[{sp}]=void 0;{_push_js(f'{x}[{k}]({y},{d})', variant)}}}"
+                f"else{{const {y}=new {s.arr_ctor}({a0});for(let {d}={a0}-1;{d}>=0;{d}--){{{y}[{d}]={st}[--{sp}];{st}[{sp}]=void 0;}}const {k}={st}[--{sp}];{st}[{sp}]=void 0;const {x}={st}[--{sp}];{st}[{sp}]=void 0;{_push_js(f'{x}[{k}](...{y})', variant)}}}"
+                f"break;}}"
             )
         if op_name == "OP_CALL_METHOD_ARR":
-            return f"{{const {y}={st}.pop(),{k}={st}.pop(),{x}={st}.pop();{_push_js(f'{x}[{k}](...{y})', variant)}break;}}"
+            return f"{{{s0}{_pop_to(y)}{_pop_to(k)}{_pop_to(x)}{_push_js(f'{x}[{k}](...{y})', variant)}break;}}"
         if op_name == "OP_NEW":
             return (
-                f"{{const {c}={nu}(),{y}={c}?{st}.splice({st}.length-{c},{c}):[],{x}={st}.pop();"
-                f"{_push_js(f'new {x}(...{y})', variant)}break;}}"
+                f"{{{_rd_u16_cold(c)}let {y}=[];if({c}){{{_pop_n_to(u, c)}{y}={u};}}{_pop_to(x)}{_push_js(f'new {x}(...{y})', variant)}break;}}"
             )
         if op_name == "OP_NEW_ARR":
-            return f"{{const {y}={st}.pop(),{x}={st}.pop();{_push_js(f'new {x}(...{y})', variant)}break;}}"
+            return f"{{{s0}{_pop_to(y)}{_pop_to(x)}{_push_js(f'new {x}(...{y})', variant)}break;}}"
+
+        if op_name == "OP_PEER_CLOSURE":
+            read_pc = (
+                f"{_rd_u16_cold(k)}{_rd_u8_cold(d)}{_rd_u32_cold(c, unsigned=True)}"
+                if self.swap_closure_wire else
+                f"{_rd_u16_cold(k)}{_rd_u32_cold(c, unsigned=True)}{_rd_u8_cold(d)}"
+            )
+            return (
+                f"{{{read_pc}"
+                f"const {y}={k}^{hex(self.peer_canon_mask)};"
+                f"let {x}={peer_memo}[{y}];"
+                f"if({x}===void 0){{const {u}=new {s.u32_ctor}(4);"
+                f"{t2}={d}^{hex(self.peer_slot_mask)};"
+                f"{s.prf4_fn}({peer_k4},{y},{t2},{u});"
+                f"{t3}=({c}^{u}[0])>>>0;{u}.fill(0);"
+                f"{x}={peer_memo}[{y}]={mk_peer}({t2},{t3});}}"
+                f"{st}[{sp}++]={x};break;}}"
+            )
 
         if op_name == "OP_CLOSURE":
-            read_cl = f"const {d}={nb}(),{c}={nu}()" if self.swap_closure_wire else f"const {c}={nu}(),{d}={nb}()"
+            read_cl = f"{_rd_u8_cold(d)}{_rd_u32_cold(c, unsigned=True)}" if self.swap_closure_wire else f"{_rd_u32_cold(c, unsigned=True)}{_rd_u8_cold(d)}"
+            copy_rg_js = (
+                f"{hc}=!0;const {x}=new {s.arr_ctor}({rn});"
+                f"for(let {k}=0;{k}<{rn};{k}++){x}[{k}]={rg}[{k}];"
+            )
             cap_elems = ["", ""]
-            cap_elems[int(env_rg)] = f"{rg}.slice()"
+            cap_elems[int(env_rg)] = x
             cap_elems[int(env_par)] = p_env
-            cap_js = f"[{cap_elems[0]},{cap_elems[1]}]"
-            async_fn_expr = (
-                f"({d}&1)?((...{y})=>{self.vm_exec_async_name}({c},{p_ths},{y},{u})):(function(...{y}){{return {self.vm_exec_async_name}({c},this,{y},{u});}})"
-            )
-            sync_fn_expr = (
-                f"({d}&1)?((...{y})=>{self.vm_exec_sync_name}({c},{p_ths},{y},{u})):(function(...{y}){{return {self.vm_exec_sync_name}({c},this,{y},{u});}})"
-            )
-            async_branch = f"if({d}&2){_push_js(async_fn_expr, variant)}else " if self.has_async_vm_fn else ""
-            sync_branch = _push_js(sync_fn_expr, variant)
-            return f"{{{read_cl},{u}={cap_js};{async_branch}{sync_branch}break;}}"
+            cap_js = f"const {u}=[{cap_elems[0]},{cap_elems[1]}];"
+            return f"{{{read_cl}{copy_rg_js}{cap_js}{st}[{sp}++]={mk_clos}({c},{u},{p_ths},{d});break;}}"
 
-        read_br = f"const {d}={rw}(),{c}={nu}();" if self.swap_branch_wire else f"const {c}={nu}(),{d}={rw}();"
         if op_name == "OP_JMP":
-            return f"{{{read_br}{rk}^={d};{pc}={bp}+{c};break;}}"
+            return f"{{if(!{ihit}){{{_rd_branch_fast(a0, a1, '')}{s2}}}{rk}^={a1};{pc}={bp}+{a0};break;}}"
         if op_name == "OP_JMP_FALSE":
-            if variant % 2 == 1:
-                return f"{{{read_br}const {x}={st}[{st}.length-1];{st}.length--;if(!{x}){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
-            return f"{{{read_br}if(!{st}.pop()){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
+            return f"{{if(!{ihit}){{{_rd_branch_fast(a0, a1, '')}{s2}}}{_pop_to(x)}if(!{x}){{{rk}^={a1};{pc}={bp}+{a0};}}break;}}"
         if op_name == "OP_JMP_TRUE":
-            return f"{{{read_br}if({st}.pop()){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
+            return f"{{if(!{ihit}){{{_rd_branch_fast(a0, a1, '')}{s2}}}{_pop_to(x)}if({x}){{{rk}^={a1};{pc}={bp}+{a0};}}break;}}"
+        if op_name == "OP_LT_JMPF":
+            return (
+                f"{{if(!{ihit}){{{_rd_branch_fast(a0, a1, '')}{s2}}}"
+                f"if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});"
+                f"const {y}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"const {x}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"if(!({x}<{y})){{{rk}^={a1};{pc}={bp}+{a0};}}break;}}"
+            )
+        if op_name == "OP_SEQ_JMPF":
+            return (
+                f"{{if(!{ihit}){{{_rd_branch_fast(a0, a1, '')}{s2}}}"
+                f"if({sp}-{bsp}<2){s.fault_fn}({e_bc_js});"
+                f"const {y}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"const {x}={st}[--{sp}];{st}[{sp}]=void 0;"
+                f"if({x}!=={y}){{{rk}^={a1};{pc}={bp}+{a0};}}break;}}"
+            )
         if op_name == "OP_JMP_NULLISH":
-            return f"{{{read_br}const {x}={st}.pop();if({x}===null||{x}===void 0){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
+            return f"{{{_rd_branch_cold(c, d)}{_pop_to(x)}if({x}===null||{x}===void 0){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
         if op_name == "OP_JMP_UNDEF":
-            return f"{{{read_br}if({st}.pop()===void 0){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
+            return f"{{{_rd_branch_cold(c, d)}{_pop_to(x)}if({x}===void 0){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
 
         if op_name == "OP_GET_ITER":
-            return f"{st}[{st}.length-1]={st}[{st}.length-1][Symbol.iterator]();break;"
+            return f"{s0}if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]={intr}[{ip_git}]({st}[{sp}-1]);break;"
         if op_name == "OP_ITER_NEXT":
             return (
-                f"{{{read_br}const {x}={st}[{st}.length-1].next();"
-                f"if({x}.done){{{rk}^={d};{pc}={bp}+{c};}}else {_push_js(f'{x}.value', variant)}break;}}"
+                f"{{{_rd_branch_cold(c, d)}if({sp}<={bsp}){s.fault_fn}({e_bc_js});const {x}={intr}[{ip_nxt}]({st}[{sp}-1]);"
+                f"if(!{x}){{{rk}^={d};{pc}={bp}+{c};}}else {st}[{sp}++]={x}[0];break;}}"
             )
         if op_name == "OP_ITER_REST":
-            return (
-                f"{{const {x}={st}.pop(),{y}=[];"
-                f"for(;;){{const {k}={x}.next();if({k}.done)break;{y}.push({k}.value);}}"
-                f"{_push_js(y, variant)}break;}}"
-            )
+            return f"{{{s0}{_pop_to(x)}{_push_js(f'{intr}[{ip_irs}]({x})', variant)}break;}}"
         if op_name == "OP_OBJ_REST":
-            return (
-                f"{{const {c}={nu}(),{k}=new Set({c}?{st}.splice({st}.length-{c},{c}).map(String):[]),{x}={st}.pop(),{y}={{}};"
-                f"if({x}!=null){{for(const {d} of Object.keys({x}))if(!{k}.has({d})){y}[{d}]={x}[{d}];}}"
-                f"{_push_js(y, variant)}break;}}"
-            )
+            return f"{{{_rd_u16_cold(c)}let {y}=[];if({c}){{{_pop_n_to(u, c)}{y}={u};}}{_pop_to(x)}{_push_js(f'{intr}[{ip_rst}]({x},{y})', variant)}break;}}"
         if op_name == "OP_FOR_IN_KEYS":
-            return f"{{const {x}={st}.pop(),{y}=[];for(const {k} in {x}){y}.push({k});{_push_js(y, variant)}break;}}"
+            return f"{{{s0}{_pop_to(x)}const {y}=[];let {d}=0;for(const {k} in {x}){y}[{d}++]={k};{st}[{sp}++]={y};break;}}"
 
         if op_name == "OP_TRY_PUSH":
             tr_elems = ["", "", ""]
             tr_elems[int(v["try_pc"])] = f"{bp}+{c}"
-            tr_elems[int(v["try_sp"])] = f"{st}.length"
+            tr_elems[int(v["try_sp"])] = sp
             tr_elems[int(v["try_rk"])] = d
-            return f"{{{read_br}{v['tr']}.push([{tr_elems[0]},{tr_elems[1]},{tr_elems[2]}]);break;}}"
+            return f"{{{_rd_branch_cold(c, d)}if(!{tr}){tr}=[];{tr}[{tsp}++]=[{tr_elems[0]},{tr_elems[1]},{tr_elems[2]}];break;}}"
         if op_name == "OP_TRY_POP":
-            return f"{v['tr']}.pop();break;"
+            return f"if(!{tr}||{tsp}<={btsp}){s.fault_fn}({e_bc_js});{tr}[--{tsp}]=void 0;break;"
         if op_name == "OP_THROW":
-            return f"throw {st}.pop();"
+            return f"{{{_pop_to(x)}throw {x};}}"
         if op_name == "OP_AWAIT":
-            return f"{st}[{st}.length-1]=await {st}[{st}.length-1];break;"
+            return f"if({sp}<={bsp}){s.fault_fn}({e_bc_js});{st}[{sp}-1]=await {st}[{sp}-1];break;"
         if op_name == "OP_RET":
-            if variant % 2 == 1:
-                return f"{{const {x}={st}[{st}.length-1];{st}.length=0;return {x};}}"
-            return f"return {st}.pop();"
+            if is_async:
+                return f"{{{s0}{_pop_to(x)}return {x};}}"
+            return (
+                f"{{{s0}{_pop_to(x)}"
+                f"if({csp}>0){{"
+                f"while({sp}>{bsp}){st}[--{sp}]=void 0;"
+                f"if({tr})while({tsp}>{btsp}){tr}[--{tsp}]=void 0;"
+                f"if(!{hc}){{for(let {k}=0;{k}<{rn};{k}++){rg}[{k}]=void 0;"
+                f"if({rn}<=16&&{rpsp}<16){rpool}[{rpsp}++]={rg};}}"
+                f"const {u}={csp}-12;"
+                f"{pc}={cs}[{u}];{bp}={cs}[{u}+1];{rk}={cs}[{u}+2];{ct}={cs}[{u}+3];"
+                f"{rg}={cs}[{u}+4];{rn}={cs}[{u}+5];{hc}={cs}[{u}+6];"
+                f"{p_ths}={cs}[{u}+7];{p_arg}={cs}[{u}+8];{p_env}={cs}[{u}+9];"
+                f"{bsp}={cs}[{u}+10];{btsp}={cs}[{u}+11];"
+                f"{cs}[{u}]={cs}[{u}+1]={cs}[{u}+2]={cs}[{u}+3]={cs}[{u}+4]={cs}[{u}+5]="
+                f"{cs}[{u}+6]={cs}[{u}+7]={cs}[{u}+8]={cs}[{u}+9]={cs}[{u}+10]={cs}[{u}+11]=void 0;"
+                f"{csp}={u};{pev}={p_env}?{p_env}[{env_rg}]:null;"
+                f"{st}[{sp}++]={x};break;}}"
+                f"return {x};}}"
+            )
 
         if op_name == "OP_INC_REG_VOID":
-            return f"{{const {c}={nu}(),{d}=({nb}()<<24)>>24;{rg}[{c}]=+{rg}[{c}]+{d};break;}}"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{_rd_u8_fast(a1, '')}{a1}=({a1}<<24)>>24;{s2}}}{rg}[{a0}]=+{rg}[{a0}]+{a1};break;}}"
         if op_name == "OP_INC_REG_PRE":
-            return f"{{const {c}={nu}(),{d}=({nb}()<<24)>>24;{_push_js(f'{rg}[{c}]=+{rg}[{c}]+{d}', variant)}break;}}"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{_rd_u8_fast(a1, '')}{a1}=({a1}<<24)>>24;{s2}}}{st}[{sp}++]=({rg}[{a0}]=+{rg}[{a0}]+{a1});break;}}"
         if op_name == "OP_INC_REG_POST":
-            return f"{{const {c}={nu}(),{d}=({nb}()<<24)>>24,{x}=+{rg}[{c}];{rg}[{c}]={x}+{d};{_push_js(x, variant)}break;}}"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{_rd_u8_fast(a1, '')}{a1}=({a1}<<24)>>24;{s2}}}const {x}=+{rg}[{a0}];{rg}[{a0}]={x}+{a1};{st}[{sp}++]={x};break;}}"
 
         if op_name == "OP_FUSED_SET_REG_IMM":
-            if self.swap_reg_imm_wire:
-                return f"{{const {x}=({nu}()<<16)>>16,{c}={nu}();{rg}[{c}]={x};break;}}"
-            return f"{{const {c}={nu}();{rg}[{c}]=({nu}()<<16)>>16;break;}}"
+            rd_pair = f"{_rd_u16_fast(a1, '')}{_rd_u16_fast(a0, '')}" if self.swap_reg_imm_wire else f"{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}"
+            return f"{{if(!{ihit}){{{rd_pair}{a1}=({a1}<<16)>>16;{s2}}}{rg}[{a0}]={a1};break;}}"
 
         if op_name == "OP_FUSED_MOV_REG":
-            if self.swap_reg_imm_wire:
-                return f"{{const {x}={nu}(),{c}={nu}();{rg}[{c}]={rg}[{x}];break;}}"
-            return f"{{const {c}={nu}();{rg}[{c}]={rg}[{nu}()];break;}}"
+            rd_pair = f"{_rd_u16_fast(a1, '')}{_rd_u16_fast(a0, '')}" if self.swap_reg_imm_wire else f"{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}"
+            return f"{{if(!{ihit}){{{rd_pair}{s2}}}{rg}[{a0}]={rg}[{a1}];break;}}"
+
+        if op_name == "OP_FUSED_ARG_TO_REG":
+            rd_pair = f"{_rd_u16_fast(a1, '')}{_rd_u16_fast(a0, '')}" if self.swap_reg_imm_wire else f"{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}"
+            return f"{{if(!{ihit}){{{rd_pair}{s2}}}{rg}[{a0}]={p_arg}[{a1}];break;}}"
+
+        if op_name == "OP_FUSED_GET_REG_IDX":
+            rd_pair = f"{_rd_u16_fast(a1, '')}{_rd_u16_fast(a0, '')}" if self.swap_reg_imm_wire else f"{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}"
+            return f"{{if(!{ihit}){{{rd_pair}{s2}}}{st}[{sp}++]={rg}[{a0}][{rg}[{a1}]];break;}}"
+
+        if op_name in ("OP_FUSED_BIN_RR", "OP_FUSED_BIN_RI"):
+            rd_pair = f"{_rd_u16_fast(a1, '')}{_rd_u16_fast(a0, '')}" if self.swap_reg_imm_wire else f"{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}"
+            imm_sx = f"{a1}=({a1}<<16)>>16;" if op_name == "OP_FUSED_BIN_RI" else ""
+            rhs_js = a1 if op_name == "OP_FUSED_BIN_RI" else f"{rg}[{a1}]"
+            sub_cases = "".join(
+                f"case {self._format_case_expr(self.bin_subop_perm[idx])}:{st}[{sp}++]=({rg}[{a0}]{_OPCODE_TO_JS_BIN[bop]}{rhs_js});break;"
+                for idx, bop in enumerate(_FUSED_BIN_OPS)
+            )
+            return f"{{if(!{ihit}){{{rd_pair}{imm_sx}{_rd_u8_fast(a2, '')}{a2}^={hex(self.bin_subop_mask)};{s3}}}switch({a2}){{{sub_cases}}}break;}}"
+
+        if op_name in ("OP_FUSED_BIN_RR_STORE", "OP_FUSED_BIN_RI_STORE"):
+            vars3 = [a0, a1, a2]
+            reads = "".join(_rd_u16_fast(vars3[pidx], "") for pidx in self.add3_perm)
+            imm_sx = f"{a2}=({a2}<<16)>>16;" if op_name == "OP_FUSED_BIN_RI_STORE" else ""
+            rhs_js = a2 if op_name == "OP_FUSED_BIN_RI_STORE" else f"{rg}[{a2}]"
+            sub_cases = "".join(
+                f"case {self._format_case_expr(self.bin_subop_perm[idx])}:{rg}[{a0}]=({rg}[{a1}]{_OPCODE_TO_JS_BIN[bop]}{rhs_js});break;"
+                for idx, bop in enumerate(_FUSED_BIN_OPS)
+            )
+            return f"{{if(!{ihit}){{{reads}{imm_sx}{_rd_u8_fast(a3, '')}{a3}^={hex(self.bin_subop_mask)};{s4}}}switch({a3}){{{sub_cases}}}break;}}"
+
+        if op_name in ("OP_TOS_IMM_BIN", "OP_TOS_REG_BIN"):
+            imm_sx = f"{a0}=({a0}<<16)>>16;" if op_name == "OP_TOS_IMM_BIN" else ""
+            rhs_js = a0 if op_name == "OP_TOS_IMM_BIN" else f"{rg}[{a0}]"
+            sub_cases = "".join(
+                f"case {self._format_case_expr(self.bin_subop_perm[idx])}:{st}[{sp}-1]=({st}[{sp}-1]{_OPCODE_TO_JS_BIN[bop]}{rhs_js});break;"
+                for idx, bop in enumerate(_FUSED_BIN_OPS)
+            )
+            return (
+                f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{imm_sx}{_rd_u8_fast(a1, '')}{a1}^={hex(self.bin_subop_mask)};{s2}}}"
+                f"if({sp}<={bsp}){s.fault_fn}({e_bc_js});switch({a1}){{{sub_cases}}}break;}}"
+            )
 
         if op_name == "OP_FUSED_ADD_REG3":
-            vars3 = [c, x, y]
-            reads = [f"{vars3[pidx]}={nu}()" for pidx in self.add3_perm]
-            return f"{{const {','.join(reads)};{rg}[{c}]={rg}[{x}]+{rg}[{y}];break;}}"
+            vars3 = [a0, a1, a2]
+            reads = "".join(_rd_u16_fast(vars3[pidx], "") for pidx in self.add3_perm)
+            return f"{{if(!{ihit}){{{reads}{s3}}}{rg}[{a0}]={rg}[{a1}]+{rg}[{a2}];break;}}"
+
+        if op_name == "OP_FUSED_GET_REG_IDX_STORE":
+            vars3 = [a0, a1, a2]
+            reads = "".join(_rd_u16_fast(vars3[pidx], "") for pidx in self.add3_perm)
+            return f"{{if(!{ihit}){{{reads}{s3}}}{rg}[{a0}]={rg}[{a1}][{rg}[{a2}]];break;}}"
+
+        if op_name == "OP_FUSED_SET_REG_IDX_VOID":
+            vars3 = [a0, a1, a2]
+            reads = "".join(_rd_u16_fast(vars3[pidx], "") for pidx in self.add3_perm)
+            return f"{{if(!{ihit}){{{reads}{s3}}}{rg}[{a0}][{rg}[{a1}]]={rg}[{a2}];break;}}"
 
         if op_name == "OP_FUSED_REG_LT_REG_JMPF":
-            return f"{{const {x}={nu}(),{y}={nu}();{read_br}if(!({rg}[{x}]<{rg}[{y}])){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}{_rd_branch_fast(a2, a3, '')}{s4}}}if(!({rg}[{a0}]<{rg}[{a1}])){{{rk}^={a3};{pc}={bp}+{a2};}}break;}}"
         if op_name == "OP_FUSED_REG_LT_IMM_JMPF":
-            return f"{{const {x}={nu}(),{y}=({nu}()<<16)>>16;{read_br}if(!({rg}[{x}]<{y})){{{rk}^={d};{pc}={bp}+{c};}}break;}}"
+            return f"{{if(!{ihit}){{{_rd_u16_fast(a0, '')}{_rd_u16_fast(a1, '')}{a1}=({a1}<<16)>>16;{_rd_branch_fast(a2, a3, '')}{s4}}}if(!({rg}[{a0}]<{a1})){{{rk}^={a3};{pc}={bp}+{a2};}}break;}}"
 
         if op_name == "OP_FUSED_GET_REG_PROP":
-            read_s = f"const {c}={nu}(),{y}={nu}(),{x}={n3}();" if self.swap_str_wire else f"const {c}={nu}(),{x}={n3}(),{y}={nu}();"
-            return f"{{{read_s}{_push_js(f'{rg}[{c}][{dec_str}({p_fid},{pc},{x},{y},-1)]', variant)}break;}}"
+            read_s = f"{_rd_u16_cold(a0, '')}{_rd_u16_cold(a2, '')}{_rd_u24_cold(a1, '')}{_rd_u16_cold(a3, '')}" if self.swap_str_wire else f"{_rd_u16_cold(a0, '')}{_rd_u24_cold(a1, '')}{_rd_u16_cold(a2, '')}{_rd_u16_cold(a3, '')}"
+            if not is_async:
+                return (
+                    f"{{if(!{ihit}){{{read_s}{s4}}}let {k};"
+                    f"if({icon}&&{a2}<=17){{const {u}=(({a1}*{hex(self.str_ring_mult)})>>>5)&127;"
+                    f"{k}={is_off}[{u}]==={a1}?{is_val}[{u}]:({is_off}[{u}]={a1},{is_val}[{u}]={dec_str}({a1},{a2},{a3},-1,{sg}));}}"
+                    f"else {k}={dec_str}({a1},{a2},{a3},-1,{sg});"
+                    f"{st}[{sp}++]={rg}[{a0}][{k}];break;}}"
+                )
+            return f"{{if(!{ihit}){{{read_s}{s4}}}{_push_js(f'{get_prop_str}({rg}[{a0}],{a1},{a2},{a3},{sg})', variant)}break;}}"
 
         if op_name == "OP_FUSED_LOAD_ROOT_PROP":
-            read_s = f"const {c}={nu}(),{y}={nu}(),{x}={n3}();" if self.swap_str_wire else f"const {c}={nu}(),{x}={n3}(),{y}={nu}();"
-            return f"{{{read_s}{_push_js(f'{roots}[{c}][{dec_str}({p_fid},{pc},{x},{y},-1)]', variant)}break;}}"
+            read_s = f"{_rd_u16_cold(a0, '')}{_rd_u16_cold(a2, '')}{_rd_u24_cold(a1, '')}{_rd_u16_cold(a3, '')}" if self.swap_str_wire else f"{_rd_u16_cold(a0, '')}{_rd_u24_cold(a1, '')}{_rd_u16_cold(a2, '')}{_rd_u16_cold(a3, '')}"
+            if not is_async:
+                return (
+                    f"{{if(!{ihit}){{{read_s}{s4}}}let {k};"
+                    f"if({icon}&&{a2}<=17){{const {u}=(({a1}*{hex(self.str_ring_mult)})>>>5)&127;"
+                    f"{k}={is_off}[{u}]==={a1}?{is_val}[{u}]:({is_off}[{u}]={a1},{is_val}[{u}]={dec_str}({a1},{a2},{a3},-1,{sg}));}}"
+                    f"else {k}={dec_str}({a1},{a2},{a3},-1,{sg});"
+                    f"{st}[{sp}++]={roots}[{a0}][{k}];break;}}"
+                )
+            return f"{{if(!{ihit}){{{read_s}{s4}}}{_push_js(f'{get_prop_str}({roots}[{a0}],{a1},{a2},{a3},{sg})', variant)}break;}}"
 
         raise AssertionError(f"Unhandled opcode handler template: {op_name}")
 
     def _make_decoy_opcode_case(
         self,
-        disp_lbl: int,
+        case_expr: str,
         idx: int,
-        v_st: str,
-        v_rg: str,
-        v_rk: str,
-        v_pc: str,
-        v_bp: str,
-        v_nb: str,
-        v_nu: str,
-        v_x: str,
-        v_y: str,
+        v: Dict[str, str],
     ) -> str:
-        style = idx % 6
+        s = self.suite
+        bc_var, step_b = v["bc_var"], v["step_b"]
+        v_st, v_sp, v_rg, v_rk, v_pc, v_bp = v["st"], v["sp"], v["rg"], v["rk"], v["pc"], v["bp"]
+        v_intr, v_x, v_y, t0 = v["intr"], v["x"], v["y"], v["t0"]
+        style = idx % 8
         c = self.rng.randint(3, 251)
+        islot = self.rng.randint(0, 9)
+        rd1_x = f"{t0}={step_b}({bc_var}[{v_pc}],{v_rk},{v_pc});{v_pc}++;{v_rk}={t0}>>>8;const {v_x}={t0}&255;"
+        rd1_y = f"{t0}={step_b}({bc_var}[{v_pc}],{v_rk},{v_pc});{v_pc}++;{v_rk}={t0}>>>8;const {v_y}={t0}&255;"
         if style == 0:
-            return f"case {disp_lbl}:{{const {v_x}={v_nu}(),{v_y}={v_nb}();{v_rg}[{v_x}]=({v_rg}[{v_y}]^{hex(c)})>>>0;break;}}"
+            return f"case {case_expr}:{{{rd1_x}{rd1_y}{v_rg}[{v_x}]=({v_rg}[{v_y}]^{hex(c)})>>>0;break;}}"
         if style == 1:
-            return f"case {disp_lbl}:{{const {v_x}={v_st}.pop();{v_st}.push(Math.imul({v_x}|0,{hex(c)})^({v_rk}&255));break;}}"
+            return f"case {case_expr}:{{const {v_x}={v_st}[--{v_sp}];{v_st}[{v_sp}++]=({s.imul_fn}({v_x}|0,{hex(c)})^({v_rk}&255));break;}}"
         if style == 2:
-            return f"case {disp_lbl}:{{const {v_x}={v_nu}();{v_st}.push(({v_rg}[{v_x}]<<3)|({v_rg}[{v_x}]>>>29));break;}}"
+            return f"case {case_expr}:{{{rd1_x}{v_st}[{v_sp}++]=(({v_rg}[{v_x}]<<3)|({v_rg}[{v_x}]>>>29));break;}}"
         if style == 3:
-            return f"case {disp_lbl}:{{if({v_st}.pop()==={hex(c)}){{{v_pc}={v_bp}+{v_nu}();{v_rk}^={hex(c)};}}else {v_nu}();break;}}"
+            return f"case {case_expr}:{{{rd1_x}if({v_st}[--{v_sp}]==={hex(c)}){{{v_pc}={v_bp}+{v_x};{v_rk}^={hex(c)};}}break;}}"
         if style == 4:
-            return f"case {disp_lbl}:{{const {v_x}={v_nb}();{v_rg}[{v_x}]=({v_st}.pop()+{v_rg}[{v_x}])|0;break;}}"
-        return f"case {disp_lbl}:{{const {v_x}={v_st}.pop(),{v_y}={v_st}.pop();{v_st}.push(({v_y}&{hex(c)})|({v_x}&~{hex(c)}));break;}}"
+            return f"case {case_expr}:{{{rd1_x}{v_rg}[{v_x}]=({v_st}[--{v_sp}]+{v_rg}[{v_x}])|0;break;}}"
+        if style == 5:
+            return f"case {case_expr}:{{const {v_x}={v_st}[--{v_sp}];{v_st}[{v_sp}++]={v_intr}[{islot}]({v_x});break;}}"
+        if style == 6:
+            return f"case {case_expr}:{{const {v_x}={v_st}[--{v_sp}],{v_y}={v_st}[--{v_sp}];{v_intr}[{islot}]({v_st}[{v_sp}-1],{v_y},{v_x});break;}}"
+        return f"case {case_expr}:{{const {v_x}={v_st}[--{v_sp}],{v_y}={v_st}[--{v_sp}];{v_st}[{v_sp}++]=(({v_y}&{hex(c)})|({v_x}&~{hex(c)}));break;}}"
 
 
 @dataclass
@@ -2823,17 +4160,21 @@ def compile_program_multi_vm(
     pack_key: Optional[str] = None,
     key_prop: str = "co:pack_key",
 ) -> MultiVMBuildResult:
+    import hmac as _hmac_mod
+
     boot_fn_names: Set[str] = set()
     virtualize_top_level_module_init(program, names, boot_names_out=boot_fn_names)
     vm_analysis: ScopeAnalysis = analysis_fn(program, hot_function_names=hot_function_names)
 
     mc_srv_ns: Optional[str] = None
+    mc_namespaces: List[Tuple[str, str]] = []
     for stmt in program.body:
-        if isinstance(stmt, ast.ImportDeclaration) and stmt.source.value == "@minecraft/server":
+        if isinstance(stmt, ast.ImportDeclaration) and stmt.source.value.startswith("@minecraft/"):
             for sp in stmt.specifiers:
                 if isinstance(sp, ast.ImportNamespaceSpecifier):
-                    mc_srv_ns = sp.local.name
-                    break
+                    mc_namespaces.append((sp.local.name, stmt.source.value))
+                    if stmt.source.value == "@minecraft/server" and mc_srv_ns is None:
+                        mc_srv_ns = sp.local.name
 
     probe = Level5BytecodeVMCompiler(
         rng=rng.fork("l5_probe"),
@@ -2843,6 +4184,7 @@ def compile_program_multi_vm(
         pack_key=pack_key,
         key_prop=key_prop,
         mc_server_ns_ident=mc_srv_ns,
+        mc_namespaces=mc_namespaces,
     )
 
     eligible_targets: List[Union[ast.FunctionDeclaration, ast.FunctionExpression, ast.ArrowFunctionExpression]] = []
@@ -2902,6 +4244,37 @@ def compile_program_multi_vm(
     else:
         num_parts = 3
 
+    suite = RuntimeCryptoSuite(rng.fork("l5_crypto_suite"), names)
+
+    has_pack_key = pack_key is not None and pack_key != ""
+    pk_salt16 = b""
+    pk_auth_dom = ""
+    pk_part_prefix = ""
+    pk_expected_tag16 = b""
+    pk_part_keys: List[Optional[bytes]] = [None] * num_parts
+    pk_derive_fn_name = ""
+    pk_flush_fn_name = ""
+    pk_boot_fn_name = ""
+
+    if has_pack_key:
+        assert pack_key is not None
+        pk_rng = rng.fork("l5_pack_key_kdf")
+        pk_salt16 = pk_rng.rand_bytes(16)
+        pk_auth_dom = pk_rng.rand_bytes(6).hex() + ":pa"
+        pk_part_prefix = pk_rng.rand_bytes(6).hex() + ":pp:"
+        pk_root32 = derive_pack_key_root256(pack_key, pk_salt16, PACK_KEY_PBKDF2_ITERS)
+        pk_auth_key32 = hkdf_expand_sha256(pk_root32, pk_auth_dom.encode("utf-8"), 32)
+        pk_expected_tag16 = _hmac_mod.digest(pk_auth_key32, pk_salt16, "sha256")[:16]
+        for k_idx in range(num_parts):
+            pk_part_keys[k_idx] = hkdf_expand_sha256(
+                pk_root32,
+                f"{pk_part_prefix}{k_idx}".encode("utf-8"),
+                32,
+            )
+        pk_derive_fn_name = names.next_name("pkd")
+        pk_flush_fn_name = names.next_name("pkf")
+        pk_boot_fn_name = names.next_name("pkb")
+
     partitions = [
         Level5BytecodeVMCompiler(
             rng=rng.fork(f"l5_vm_p{k}"),
@@ -2911,30 +4284,18 @@ def compile_program_multi_vm(
             pack_key=pack_key,
             key_prop=key_prop,
             mc_server_ns_ident=mc_srv_ns,
+            mc_namespaces=mc_namespaces,
+            suite=suite,
+            part_idx=k,
+            pk_part_key32=pk_part_keys[k],
+            pk_derive_fn_name=pk_derive_fn_name,
+            pk_flush_fn_name=pk_flush_fn_name,
         )
         for k in range(num_parts)
     ]
 
     assignments = [idx % num_parts for idx in range(num_eligible)]
     rng.shuffle(assignments)
-
-    compiled_map: Dict[int, Tuple[Level5BytecodeVMCompiler, int]] = {}
-    late_fallbacks = 0
-
-    for target_fn, p_idx in zip(eligible_targets, assignments):
-        part = partitions[p_idx]
-        fid = part._try_compile_root_function(target_fn)
-        if fid is not None:
-            compiled_map[id(target_fn)] = (part, fid)
-        else:
-            late_fallbacks += 1
-            for ch in ast.iter_child_nodes(target_fn):
-                part._walk_and_compile_containers(ch, False)
-
-    active_parts = [p for p in partitions if p.compiled_fn_count > 0]
-    if not active_parts:
-        total_fb = pre_fallbacks + sum(p.fallback_fn_count for p in partitions)
-        return MultiVMBuildResult([], 0, total_fb, 0, 0, 0)
 
     exported_local_names: Set[str] = set()
     for stmt in program.body:
@@ -2948,18 +4309,32 @@ def compile_program_multi_vm(
             if isinstance(stmt.declaration, ast.FunctionDeclaration) and stmt.declaration.id is not None:
                 exported_local_names.add(stmt.declaration.id.name)
 
-    erasable_candidates: Dict[str, Tuple[ast.FunctionDeclaration, Level5BytecodeVMCompiler, int]] = {}
+    eligible_target_ids: Set[int] = {id(t) for t in eligible_targets}
+    target_to_part_idx: Dict[int, int] = {
+        id(t): p_idx for t, p_idx in zip(eligible_targets, assignments)
+    }
+
+    pre_erasable_fn_decls: Dict[str, ast.FunctionDeclaration] = {}
+    lifted_empty_let_decls: List[ast.VariableDeclaration] = []
+    lifted_decl_id_nodes: Set[int] = set()
     for stmt in program.body:
         if (
             isinstance(stmt, ast.FunctionDeclaration)
             and stmt.id is not None
             and stmt.id.name not in exported_local_names
-            and id(stmt) in compiled_map
+            and id(stmt) in eligible_target_ids
         ):
-            p_owner, f_id = compiled_map[id(stmt)]
-            erasable_candidates[stmt.id.name] = (stmt, p_owner, f_id)
+            pre_erasable_fn_decls[stmt.id.name] = stmt
+        elif (
+            isinstance(stmt, ast.VariableDeclaration)
+            and stmt.kind == "let"
+            and all(d.init is None and isinstance(d.id, ast.Identifier) for d in stmt.declarations)
+        ):
+            lifted_empty_let_decls.append(stmt)
+            for d in stmt.declarations:
+                lifted_decl_id_nodes.add(id(d.id))
 
-    def _is_erasable_boot_call(stmt: ast.Node) -> Optional[str]:
+    def _is_boot_call_to(stmt: ast.Node, allowed: Set[str]) -> Optional[str]:
         if (
             isinstance(stmt, ast.ExpressionStatement)
             and isinstance(stmt.expression, ast.CallExpression)
@@ -2967,110 +4342,294 @@ def compile_program_multi_vm(
             and not stmt.expression.arguments
         ):
             bn = stmt.expression.callee.name
-            if bn in boot_fn_names and bn in erasable_candidates:
+            if bn in boot_fn_names and bn in allowed:
                 return bn
         return None
 
-    outer_referenced: Set[str] = set()
-    candidate_stmt_ids = {id(t[0]) for t in erasable_candidates.values()}
-    for stmt in program.body:
-        if id(stmt) in candidate_stmt_ids:
-            continue
-        if _is_erasable_boot_call(stmt) is not None:
-            continue
-        for sub in ast.walk_ast(stmt):
-            if isinstance(sub, ast.Identifier) and sub.name in erasable_candidates:
-                outer_referenced.add(sub.name)
+    pre_erasable_stmt_ids: Set[int] = {id(fn_d) for fn_d in pre_erasable_fn_decls.values()}
+    outer_referenced_idents: Set[str] = set()
 
-    erased_fns = {
-        fn_nm: info
-        for fn_nm, info in erasable_candidates.items()
-        if fn_nm not in outer_referenced
+    def _walk_outer_refs(node: ast.Node) -> None:
+        if id(node) in eligible_target_ids:
+            return
+        if isinstance(node, ast.Identifier) and id(node) not in lifted_decl_id_nodes:
+            outer_referenced_idents.add(node.name)
+            return
+        for ch in ast.iter_child_nodes(node):
+            _walk_outer_refs(ch)
+
+    for stmt in program.body:
+        if id(stmt) in pre_erasable_stmt_ids:
+            continue
+        if _is_boot_call_to(stmt, set(pre_erasable_fn_decls.keys())) is not None:
+            continue
+        _walk_outer_refs(stmt)
+
+    pre_erased_fn_names: Set[str] = {
+        fn_nm for fn_nm in pre_erasable_fn_decls
+        if fn_nm not in outer_referenced_idents
     }
 
-    def _make_vm_closure_expr(part: Level5BytecodeVMCompiler, fid: int, is_async: bool) -> ast.FunctionExpression:
-        va = names.next_name("va")
-        runner = part.vm_exec_async_name if is_async else part.vm_exec_sync_name
-        call_node = ast.CallExpression(
-            callee=ast.Identifier(runner),
-            arguments=[
-                ast.NumericLiteral(fid, hex(fid), True),
-                ast.ThisExpression(),
-                ast.Identifier(va),
-                ast.NullLiteral(),
-            ],
-        )
-        return ast.FunctionExpression(
-            id=None,
-            params=[ast.RestElement(argument=ast.Identifier(va))],
-            body=ast.BlockStatement(body=[ast.ReturnStatement(argument=call_node)]),
-            is_async=False,
-            is_generator=False,
-        )
+    cand_heap_vars: Set[str] = set()
+    for lstmt in lifted_empty_let_decls:
+        for d in lstmt.declarations:
+            assert isinstance(d.id, ast.Identifier)
+            vnm = d.id.name
+            if vnm not in exported_local_names and vnm not in outer_referenced_idents:
+                cand_heap_vars.add(vnm)
 
-    shared_closure_declarators: List[ast.VariableDeclarator] = []
-    for fn_nm, (fn_decl, p_owner, f_id) in sorted(erased_fns.items()):
-        hitting_parts = [
-            p for p in active_parts
-            if any(isinstance(rx, ast.Identifier) and rx.name == fn_nm for rx in p.root_exprs)
+    var_part_usage: Dict[str, Set[int]] = {vnm: set() for vnm in cand_heap_vars}
+    part_peer_fn_usage: Dict[int, Set[str]] = {k: set() for k in range(num_parts)}
+
+    for target_fn, p_idx in zip(eligible_targets, assignments):
+        for sub in ast.walk_ast(target_fn):
+            if isinstance(sub, ast.Identifier):
+                b = vm_analysis.ident_to_binding.get(id(sub))
+                if b is not None and b.scope.kind == "module":
+                    if b.name in var_part_usage:
+                        var_part_usage[b.name].add(p_idx)
+                    elif b.name in pre_erased_fn_names and b.name not in boot_fn_names:
+                        if not (isinstance(target_fn, ast.FunctionDeclaration) and target_fn.id is sub):
+                            part_peer_fn_usage[p_idx].add(b.name)
+
+    shared_heap_list: List[str] = []
+    priv_heap_lists: Dict[int, List[str]] = {k: [] for k in range(num_parts)}
+    all_absorbed_heap_vars: Set[str] = set()
+
+    for vnm in sorted(cand_heap_vars):
+        used_parts = var_part_usage[vnm]
+        all_absorbed_heap_vars.add(vnm)
+        if len(used_parts) == 1:
+            only_p = next(iter(used_parts))
+            priv_heap_lists[only_p].append(vnm)
+        elif len(used_parts) >= 2:
+            shared_heap_list.append(vnm)
+
+    rng.shuffle(shared_heap_list)
+    shared_heap_map: Dict[str, int] = {vnm: idx for idx, vnm in enumerate(shared_heap_list)}
+    shared_heap_var = names.next_name("vmsh") if shared_heap_map else ""
+
+    for k_idx, p in enumerate(partitions):
+        plist = priv_heap_lists[k_idx]
+        p.rng.shuffle(plist)
+        p.priv_heap_map = {vnm: idx for idx, vnm in enumerate(plist)}
+
+    reserved_by_node_id: Dict[int, Tuple[int, int]] = {}
+    erased_fn_info: Dict[str, Tuple[ast.FunctionDeclaration, Level5BytecodeVMCompiler, int, int]] = {}
+
+    for target_fn, p_idx in zip(eligible_targets, assignments):
+        if (
+            isinstance(target_fn, ast.FunctionDeclaration)
+            and target_fn.id is not None
+            and target_fn.id.name in pre_erased_fn_names
+        ):
+            part = partitions[p_idx]
+            res_fid, res_cap = part.reserve_function_slot(is_async=target_fn.is_async)
+            reserved_by_node_id[id(target_fn)] = (res_fid, res_cap)
+            erased_fn_info[target_fn.id.name] = (target_fn, part, res_fid, res_cap)
+
+    peer_callable_names = sorted(fn_nm for fn_nm in erased_fn_info if fn_nm not in boot_fn_names)
+    rng.shuffle(peer_callable_names)
+    canon_peer_slot_map: Dict[str, int] = {fn_nm: idx for idx, fn_nm in enumerate(peer_callable_names)}
+    peer_memo_var = names.next_name("vmpc") if canon_peer_slot_map else ""
+
+    for k_idx, p in enumerate(partitions):
+        p.shared_heap_var = shared_heap_var
+        p.shared_heap_map = shared_heap_map
+        p.peer_memo_var = peer_memo_var
+
+        used_callees = sorted(fn_nm for fn_nm in part_peer_fn_usage[k_idx] if fn_nm in erased_fn_info)
+        needed_runners_for_p: List[Tuple[int, bool]] = sorted({
+            (target_to_part_idx[id(erased_fn_info[fn_nm][0])], bool(erased_fn_info[fn_nm][0].is_async))
+            for fn_nm in used_callees
+        })
+        p.rng.shuffle(needed_runners_for_p)
+        p.peer_runner_names = [
+            (partitions[q_idx].vm_exec_async_name if is_a else partitions[q_idx].vm_exec_sync_name)
+            for q_idx, is_a in needed_runners_for_p
         ]
-        if not hitting_parts:
-            continue
-        if len(hitting_parts) == 1:
-            p_single = hitting_parts[0]
-            clos_expr = _make_vm_closure_expr(p_owner, f_id, fn_decl.is_async)
-            p_single.root_exprs = [
-                clos_expr if (isinstance(rx, ast.Identifier) and rx.name == fn_nm) else rx
-                for rx in p_single.root_exprs
-            ]
-        else:
-            sh_var = names.next_name("shf")
-            shared_closure_declarators.append(ast.VariableDeclarator(
-                id=ast.Identifier(sh_var),
-                init=_make_vm_closure_expr(p_owner, f_id, fn_decl.is_async),
-            ))
-            for p_hit in hitting_parts:
-                p_hit.root_exprs = [
-                    ast.Identifier(sh_var) if (isinstance(rx, ast.Identifier) and rx.name == fn_nm) else rx
-                    for rx in p_hit.root_exprs
-                ]
+        runner_to_slot = {pair: s_idx for s_idx, pair in enumerate(needed_runners_for_p)}
+        p.peer_fn_directory = {}
+        for fn_nm in used_callees:
+            fn_d, p_own, r_fid, r_cap = erased_fn_info[fn_nm]
+            canon_id = canon_peer_slot_map[fn_nm]
+            rslot = runner_to_slot[(target_to_part_idx[id(fn_d)], bool(fn_d.is_async))]
+            target_wcap = p_own._encode_wire_cap(r_fid, r_cap)
+            blinded_wcap = p._blind_peer_wire_cap(canon_id, rslot, target_wcap)
+            p.peer_fn_directory[fn_nm] = (canon_id, rslot, blinded_wcap)
 
-    erased_stmt_ids = {id(info[0]) for info in erased_fns.values()}
+    compiled_map: Dict[int, Tuple[Level5BytecodeVMCompiler, int]] = {}
+
+    for target_fn, p_idx in zip(eligible_targets, assignments):
+        part = partitions[p_idx]
+        res_slot = reserved_by_node_id.get(id(target_fn))
+        fid = part._try_compile_root_function(
+            target_fn,
+            reserved_slot=res_slot,
+            rewrite_outer_stub=(res_slot is None),
+        )
+        if fid is not None:
+            compiled_map[id(target_fn)] = (part, fid)
+        else:
+            if (
+                isinstance(target_fn, ast.FunctionDeclaration)
+                and target_fn.id is not None
+                and target_fn.id.name in erased_fn_info
+            ):
+                del erased_fn_info[target_fn.id.name]
+            for ch in ast.iter_child_nodes(target_fn):
+                part._walk_and_compile_containers(ch, False)
+
+    referenced_part_set: Set[Level5BytecodeVMCompiler] = {
+        info[1] for info in erased_fn_info.values()
+    }
+    active_parts = [p for p in partitions if p.compiled_fn_count > 0 or p in referenced_part_set]
+    if not active_parts:
+        total_fb = pre_fallbacks + sum(p.fallback_fn_count for p in partitions)
+        return MultiVMBuildResult([], 0, total_fb, 0, 0, 0)
+
+    erased_stmt_ids = {id(info[0]) for info in erased_fn_info.values()}
+    erased_names_final = set(erased_fn_info.keys())
     new_body: List[ast.Node] = []
     for stmt in program.body:
         if id(stmt) in erased_stmt_ids:
             continue
-        b_hit = _is_erasable_boot_call(stmt)
-        if b_hit is not None and b_hit in erased_fns:
-            f_decl, p_owner, f_id = erased_fns[b_hit]
+        if stmt in lifted_empty_let_decls:
+            kept_decls = [
+                d for d in stmt.declarations
+                if not (isinstance(d.id, ast.Identifier) and d.id.name in all_absorbed_heap_vars)
+            ]
+            if kept_decls:
+                stmt.declarations = kept_decls
+                new_body.append(stmt)
+            continue
+        b_hit = _is_boot_call_to(stmt, erased_names_final)
+        if b_hit is not None:
+            f_decl, p_owner, f_id, f_cap = erased_fn_info[b_hit]
             runner = p_owner.vm_exec_async_name if f_decl.is_async else p_owner.vm_exec_sync_name
-            new_body.append(ast.ExpressionStatement(
-                expression=ast.CallExpression(
-                    callee=ast.Identifier(runner),
-                    arguments=[
-                        ast.NumericLiteral(f_id, hex(f_id), True),
-                        ast.UndefinedLiteral(),
-                        ast.ArrayExpression(elements=[]),
-                        ast.NullLiteral(),
-                    ],
-                )
-            ))
+            boot_cap = p_owner._encode_wire_cap(f_id, f_cap)
+            if has_pack_key:
+                new_body.append(ast.ExpressionStatement(
+                    expression=ast.CallExpression(
+                        callee=ast.Identifier(pk_boot_fn_name),
+                        arguments=[
+                            ast.Identifier(runner),
+                            ast.NumericLiteral(boot_cap, hex(boot_cap), True),
+                        ],
+                    )
+                ))
+            else:
+                new_body.append(ast.ExpressionStatement(
+                    expression=ast.CallExpression(
+                        callee=ast.Identifier(runner),
+                        arguments=[
+                            ast.NumericLiteral(boot_cap, hex(boot_cap), True),
+                            ast.UndefinedLiteral(),
+                            ast.ArrayExpression(elements=[]),
+                            ast.NullLiteral(),
+                        ],
+                    )
+                ))
             continue
         new_body.append(stmt)
     program.body = new_body
 
-    peer_sync_names = [p.vm_exec_sync_name for p in active_parts]
+    for p in active_parts:
+        p._prepare_vm_functions_ast()
+
     runtime_stmts: List[ast.Node] = []
-    if shared_closure_declarators:
-        runtime_stmts.append(ast.VariableDeclaration(kind="const", declarations=shared_closure_declarators))
+    runtime_stmts.extend(parse_js(suite.emit_setup_js(mc_namespaces), "<l5_v6_suite>").body)
+
+    if has_pack_key:
+        pk_alpha = make_shuffled_alphabet(rng)
+        salt_b64 = encode_custom64(list(pk_salt16), pk_alpha)
+        tag_b64 = encode_custom64(list(pk_expected_tag16), pk_alpha)
+
+        def _mstr(txt: str) -> str:
+            mk = rng.randint(0x17, 0xE7)
+            return f"{suite.fcc_fn}({','.join(f'{hex(ord(ch) ^ mk)}^{hex(mk)}' for ch in txt)})"
+
+        p_pi = names.next_name("pi")
+        v_rk = names.next_name("rk")
+        v_sl = names.next_name("sl")
+        v_tg = names.next_name("tg")
+        v_rt = names.next_name("rt")
+        v_ak = names.next_name("ak")
+        v_at = names.next_name("at")
+        v_ok = names.next_name("ok")
+        v_ps = names.next_name("ps")
+
+        world_lookup_js = ""
+        if mc_srv_ns is not None:
+            world_lookup_js = (
+                f"if(!{v_rk}){{try{{{v_rk}={mc_srv_ns}[{_mstr('world')}]?.[{_mstr('getDynamicProperty')}]?.({_mstr(key_prop or 'co:pack_key')});}}catch{{}}}}"
+            )
+
+        v_bq = names.next_name("bq")
+        v_bc = names.next_name("bc")
+        v_bf = names.next_name("bf")
+        v_bw = names.next_name("bw")
+        p_rf = names.next_name("rf")
+        p_cp = names.next_name("cp")
+        v_be = names.next_name("be")
+        v_bi = names.next_name("bi")
+
+        wload_hook_js = ""
+        if mc_srv_ns is not None:
+            wload_hook_js = (
+                f"if(!{v_bw}){{{v_bw}=!0;try{{{mc_srv_ns}[{_mstr('world')}]?.[{_mstr('afterEvents')}]?.[{_mstr('worldLoad')}]?.[{_mstr('subscribe')}]?.(()=>{{try{{{pk_flush_fn_name}();}}catch{{}}}});}}catch{{}}}}"
+            )
+
+        pk_coord_js = (
+            f"const {v_bq}=[];let {v_bc}=0,{v_bf}=!1,{v_bw}=!1;"
+            f"const {pk_derive_fn_name}={p_pi}=>{{"
+            f"let {v_rk}=globalThis[{_mstr('__CO_KEY')}];"
+            f"{world_lookup_js}"
+            f"if(typeof {v_rk}!=={_mstr('string')}||!{v_rk}.length){suite.fault_fn}({_mstr('E_KEY')});"
+            f"const {v_sl}={suite.b64_dec_fn}(\"{salt_b64}\",\"{pk_alpha}\"),"
+            f"{v_tg}={suite.b64_dec_fn}(\"{tag_b64}\",\"{pk_alpha}\"),"
+            f"{v_rt}={suite.pbkdf2_fn}({v_rk},{v_sl},{PACK_KEY_PBKDF2_ITERS}),"
+            f"{v_ak}={suite.hkdf_fn}({v_rt},\"{pk_auth_dom}\"),"
+            f"{v_at}={suite.hmac_fn}({v_ak},{v_sl});"
+            f"{v_ak}.fill(0);{v_sl}.fill(0);"
+            f"const {v_ok}={suite.ct_eq16_fn}({v_at},{v_tg});"
+            f"{v_at}.fill(0);{v_tg}.fill(0);"
+            f"if(!{v_ok}){{{v_rt}.fill(0);{suite.fault_fn}({_mstr('E_AUTH')});}}"
+            f"const {v_ps}={suite.hkdf_fn}({v_rt},\"{pk_part_prefix}\"+{p_pi});"
+            f"{v_rt}.fill(0);return {v_ps};}},"
+            f"{pk_flush_fn_name}=()=>{{if({v_bf}||!({v_bc}<{v_bq}.length))return;{v_bf}=!0;"
+            f"try{{while({v_bc}<{v_bq}.length){{const {v_bi}={v_bq}[{v_bc}];{v_bi}[0]({v_bi}[1],void 0,[],null);{v_bq}[{v_bc}++]=void 0;}}"
+            f"{v_bq}.length=0;{v_bc}=0;}}finally{{{v_bf}=!1;}}}},"
+            f"{pk_boot_fn_name}=({p_rf},{p_cp})=>{{try{{{p_rf}({p_cp},void 0,[],null);}}"
+            f"catch({v_be}){{if({suite.is_fatal_fn}({v_be})&&{v_be}.message==={_mstr('[CO:E_KEY]')}){{{v_bq}[{v_bq}.length]=[{p_rf},{p_cp}];{wload_hook_js}return;}}throw {v_be};}}}};"
+        )
+        runtime_stmts.extend(parse_js(pk_coord_js, "<l5_v6_pkcoord>").body)
+
+    if shared_heap_map and any(p.uses_shared_heap for p in active_parts):
+        runtime_stmts.append(ast.VariableDeclaration(
+            kind="const",
+            declarations=[ast.VariableDeclarator(
+                id=ast.Identifier(shared_heap_var),
+                init=ast.ArrayExpression(elements=[]),
+            )],
+        ))
+
+    if peer_memo_var and any(p.uses_peer_closure for p in active_parts):
+        runtime_stmts.append(ast.VariableDeclaration(
+            kind="const",
+            declarations=[ast.VariableDeclarator(
+                id=ast.Identifier(peer_memo_var),
+                init=ast.ArrayExpression(elements=[]),
+            )],
+        ))
 
     for p in active_parts:
-        runtime_stmts.extend(p._build_vm_runtime_ast(peer_sync_vm_names=peer_sync_names))
+        runtime_stmts.extend(p._finalize_vm_runtime_ast())
 
     total_compiled = sum(p.compiled_fn_count for p in active_parts)
     total_fallbacks = pre_fallbacks + sum(p.fallback_fn_count for p in partitions)
     total_instrs = sum(p.total_instructions for p in active_parts)
-    total_str_b = sum(len(p.str_blob) for p in active_parts)
+    total_str_b = sum(max(0, len(p.str_blob) - p.intr_blob_len) for p in active_parts)
 
     return MultiVMBuildResult(
         runtime_stmts=runtime_stmts,
